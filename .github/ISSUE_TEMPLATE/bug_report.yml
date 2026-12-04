@@ -1,0 +1,49 @@
+name: Bug report
+description: Report a reproducible problem in PI GUI.
+title: "[Bug]: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please use synthetic examples. Do not paste credentials, provider responses, prompts, session IDs, PI transcripts, or GUI workspace data.
+  - type: input
+    id: version
+    attributes:
+      label: PI GUI version or commit
+      placeholder: "0.3.0 alpha or commit hash"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: "Windows version and architecture"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Use synthetic data and redact personal paths.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant, redacted diagnostics
+      description: Remove secrets, personal paths, session IDs, prompts, and transcript content before sharing.
+    validations:
+      required: false

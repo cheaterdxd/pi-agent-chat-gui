@@ -1,0 +1,47 @@
+//! JSONL bridge to a user-owned PI installation. No model API or credential storage here.
+pub mod launcher;
+mod transport;
+pub use transport::{Bridge, Event};
+
+use serde_json::Value;
+
+pub fn content_text(value: &Value) -> String {
+    if let Some(text) = value.as_str() {
+        return text.to_owned();
+    }
+    value
+        .as_array()
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter(|b| b["type"] == "text")
+                .filter_map(|b| b["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+mod queue;
+mod tools;
+pub use queue::{QueueLane, QueuedInput, queue_snapshot};
+
+#[derive(Clone, Default)]
+pub struct ToolRun {
+    pub id: String,
+    pub name: String,
+    pub input: String,
+    pub output: String,
+    pub finished: bool,
+    pub error: bool,
+    pub duration_ms: Option<u64>,
+    /// Bounded, single-line input summary prepared on ingestion, never from output.
+    pub target: String,
+    /// Live execution only; historical unfinished calls must never become Running.
+    pub active: bool,
+    pub result_missing: bool,
+    pub non_text_output: bool,
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

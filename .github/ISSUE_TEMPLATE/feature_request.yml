@@ -1,0 +1,30 @@
+name: Feature idea
+description: Propose a focused improvement to PI GUI.
+title: "[Feature]: "
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        PI GUI is a control surface, not an IDE. Proposals should preserve PI ownership of sessions, configuration, authentication, and execution.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem to solve
+      description: What user difficulty does this address?
+    validations:
+      required: true
+  - type: textarea
+    id: approach
+    attributes:
+      label: Proposed behavior
+      description: Describe the smallest useful interaction.
+    validations:
+      required: true
+  - type: textarea
+    id: boundaries
+    attributes:
+      label: Safety and ownership considerations
+      description: Explain any effects on PI files, processes, queue state, credentials, or user data.
+    validations:
+      required: false

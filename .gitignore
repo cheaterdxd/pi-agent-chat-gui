@@ -1,0 +1,25 @@
+/target/
+/.local/
+/.playwright-mcp/
+
+# Screenshots with local paths or live-session content stay local
+/docs/screenshots/live-rpc-*.png
+/docs/screenshots/chat-rework-connected-session.png
+/docs/screenshots/chat-rework-dark.png
+/docs/screenshots/chat-rework-queue*.png
+/docs/screenshots/preview-v2.png
+/docs/screenshots/projects-v2.png
+/docs/screenshots/layout-clarity-session-details.png
+
+# Local credentials and environment overrides
+.env
+.env.*
+!.env.example
+
+# Build and diagnostic output
+*.pdb
+*.log
+
+# OS metadata
+.DS_Store
+Thumbs.db
