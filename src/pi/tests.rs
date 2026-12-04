@@ -260,3 +260,17 @@ fn oversize_record_has_a_hard_limit() {
             .contains("8 MiB")
     );
 }
+
+#[test]
+fn outgoing_extension_responses_obey_the_jsonl_record_limit() {
+    let bridge = super::Bridge::start(
+        99,
+        || Err("synthetic launch; no process".into()),
+        eframe::egui::Context::default(),
+    );
+    let value = serde_json::json!({
+        "type": "extension_ui_response",
+        "text": "x".repeat(super::transport::MAX_RECORD)
+    });
+    assert!(bridge.reply(value).unwrap_err().contains("8 MiB"));
+}

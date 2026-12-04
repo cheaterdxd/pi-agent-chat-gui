@@ -3,7 +3,7 @@ use crate::pi::{self, Bridge, Event, ToolRun, launcher};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -27,6 +27,7 @@ enum Pending {
     },
     Prompt {
         text: String,
+        wire_text: String,
         during_run: bool,
         after_message: usize,
     },
@@ -35,12 +36,14 @@ enum Pending {
     ClearQueue,
     SetModel,
     SetThinking,
+    Commands,
 }
 #[derive(Default)]
 pub(super) struct Live {
     pub bridge: Option<Bridge>,
     pub phase: Phase,
     pub generation: u64,
+    pub run_revision: u64,
     pub read_only: bool,
     pub skip_project: bool,
     pub pid: Option<u32>,
@@ -49,6 +52,12 @@ pub(super) struct Live {
     pub thinking: String,
     pub models: Vec<Value>,
     pub levels: Vec<String>,
+    pub commands: Vec<pi::commands::Command>,
+    pub commands_error: Option<String>,
+    pub commands_loaded: bool,
+    commands_requested: bool,
+    // Runtime-only exact wire-to-draft mapping for PI-returned queue recovery.
+    attachment_recovery: Vec<(String, String)>,
     pub stats: Option<super::context_meter::UsageStats>,
     usage_revision: u64,
     compacting: bool,
@@ -79,7 +88,11 @@ impl Live {
         self.bridge.is_some()
     }
     pub fn ready(&self) -> bool {
-        self.phase == Phase::Ready && self.pending.is_empty()
+        self.phase == Phase::Ready
+            && self
+                .pending
+                .values()
+                .all(|pending| matches!(pending, Pending::Commands))
     }
     pub fn visible_stats(&self, session: usize) -> Option<&super::context_meter::UsageStats> {
         if self.committed
@@ -98,6 +111,10 @@ impl Live {
         self.next_session = None;
         self.message_index = None;
         self.pending.clear();
+        self.commands.clear();
+        self.commands_error = None;
+        self.commands_loaded = false;
+        self.commands_requested = false;
         self.stats = None;
     }
     fn invalidate_usage(&mut self) {
@@ -192,6 +209,11 @@ impl HarnessApp {
         self.live.pending.clear();
         self.live.models.clear();
         self.live.levels.clear();
+        self.live.commands.clear();
+        self.live.commands_error = None;
+        self.live.commands_loaded = false;
+        self.live.commands_requested = false;
+        self.live.attachment_recovery.clear();
         self.live.stats = None;
         self.live.compacting = false;
         self.live.usage_revision = 0;
@@ -203,6 +225,10 @@ impl HarnessApp {
         self.notice = "Starting owned PI process and reading its state…".into();
     }
     pub(super) fn disconnect_live(&mut self) {
+        self.cancel_attachment_send();
+        self.live.commands.clear();
+        self.live.commands_loaded = false;
+        self.autocomplete.close();
         if let Some(bridge) = &self.live.bridge {
             bridge.disconnect();
             self.live.phase = Phase::Disconnecting;
@@ -210,24 +236,83 @@ impl HarnessApp {
         }
     }
     pub(super) fn submit_live(&mut self) {
-        let text = self.sessions[self.active].draft.trim().to_owned();
-        if text.is_empty() {
+        if self.attachment_send.is_some() {
             return;
+        }
+        let draft = self.sessions[self.active].draft.trim().to_owned();
+        let Some(busy) = self.validate_live_submission(&draft) else {
+            return;
+        };
+        match crate::file_search::selected_mentions(&draft) {
+            Ok(mentions) if !mentions.is_empty() => {
+                let session = &self.sessions[self.active];
+                self.attachment_send = Some(PendingAttachmentSend {
+                    session_id: session.id.clone(),
+                    folder: PathBuf::from(&session.folder),
+                    generation: self.live.generation,
+                    run_revision: self.live.run_revision,
+                    draft: draft.clone(),
+                    mode: self.mode,
+                    busy,
+                    job: crate::file_search::ResolveJob::start(
+                        PathBuf::from(&session.folder),
+                        draft,
+                    ),
+                    prepared: None,
+                });
+                self.notice = format!(
+                    "Preparing {} selected file(s) off the UI thread…",
+                    mentions.len()
+                );
+            }
+            Ok(_) => self.dispatch_live_prompt(draft.clone(), draft, busy),
+            Err(error) => self.notice = error,
+        }
+    }
+
+    fn validate_live_submission(&mut self, text: &str) -> Option<bool> {
+        if text.is_empty() {
+            return None;
         }
         let busy = self.live.phase == Phase::Busy;
         if !self.live.ready() && !busy {
             self.notice =
                 "Connect PI and wait until it is ready before sending. Your draft is preserved."
                     .into();
-            return;
+            return None;
+        }
+        let command_name = text
+            .trim_start()
+            .strip_prefix('/')
+            .and_then(|text| text.split_whitespace().next());
+        if busy
+            && self.live.commands.iter().any(|command| {
+                Some(command.name.as_str()) == command_name
+                    && command.source == pi::commands::Source::Extension
+            })
+        {
+            self.notice = "Extension commands require New task while PI is idle; Steer/Follow-up do not execute extension commands.".into();
+            return None;
         }
         if busy && self.mode == SendMode::Message {
             self.notice = "Choose Steer active run or Queue follow-up while PI is running.".into();
-            return;
+            return None;
         }
         if !busy && self.mode != SendMode::Message {
             self.notice =
                 "Steer and follow-up require an active PI run. Choose New task to start.".into();
+            return None;
+        }
+        Some(busy)
+    }
+
+    fn dispatch_live_prompt(&mut self, payload: String, recovery: String, busy: bool) {
+        let Some(busy_now) = self.validate_live_submission(&recovery) else {
+            return;
+        };
+        if busy != busy_now {
+            self.notice =
+                "PI run state changed while preparing the prompt. Review and send again.".into();
             return;
         }
         let kind = match self.mode {
@@ -235,15 +320,41 @@ impl HarnessApp {
             SendMode::Steer => "steer",
             SendMode::FollowUp => "follow_up",
         };
+        let remember = payload != recovery
+            && !self
+                .live
+                .attachment_recovery
+                .iter()
+                .any(|(wire, _)| wire == &payload);
+        if remember
+            && (self.live.attachment_recovery.len() >= 32
+                || self
+                    .live
+                    .attachment_recovery
+                    .iter()
+                    .map(|(wire, draft)| wire.len() + draft.len())
+                    .sum::<usize>()
+                    .saturating_add(payload.len() + recovery.len())
+                    > 16 * 1024 * 1024)
+        {
+            self.notice = "File recovery memory is full. Reconnect PI before attaching more files. Your draft is preserved.".into();
+            return;
+        }
         match self.request_live(
-            json!({"type":kind,"message":text}),
+            json!({"type":kind,"message":payload}),
             Pending::Prompt {
-                text: text.clone(),
+                // Recovery uses the visible draft reference, while deduplication
+                // also recognizes the expanded text PI may already have recorded.
+                text: recovery.clone(),
+                wire_text: payload.clone(),
                 during_run: busy,
                 after_message: self.sessions[self.active].messages.len(),
             },
         ) {
             Ok(()) => {
+                if remember {
+                    self.live.attachment_recovery.push((payload, recovery));
+                }
                 self.sessions[self.active].draft.clear();
                 self.workspace_changed();
                 self.flush_workspace(false);
@@ -254,7 +365,110 @@ impl HarnessApp {
             Err(error) => self.notice = error,
         }
     }
+
+    pub(super) fn poll_attachment_send(&mut self) {
+        let stale = self.attachment_send.as_ref().is_some_and(|pending| {
+            self.sessions.get(self.active).is_none_or(|session| {
+                session.id != pending.session_id
+                    || Path::new(&session.folder) != pending.folder
+                    || self.live.generation != pending.generation
+                    || self.live.run_revision != pending.run_revision
+                    || session.draft.trim() != pending.draft
+                    || self.mode != pending.mode
+            })
+        });
+        if stale {
+            self.attachment_send.take();
+            self.notice =
+                "The draft or session changed while preparing file context. Nothing was sent."
+                    .into();
+            return;
+        }
+        let result = self
+            .attachment_send
+            .as_mut()
+            .and_then(|pending| pending.job.poll());
+        if let Some(result) = result {
+            match result {
+                Ok(payload) => {
+                    if let Some(pending) = &mut self.attachment_send {
+                        pending.prepared = Some(payload);
+                    }
+                }
+                Err(error) => {
+                    self.attachment_send.take();
+                    self.notice = format!("File context was not sent. {error}");
+                }
+            }
+        }
+    }
+
+    pub(super) fn finish_attachment_send(&mut self) {
+        if !self
+            .attachment_send
+            .as_ref()
+            .is_some_and(|pending| pending.prepared.is_some())
+        {
+            return;
+        }
+        let pending = self
+            .attachment_send
+            .take()
+            .expect("prepared attachment send exists");
+        let Some(session) = self.sessions.get(self.active) else {
+            self.notice = "The selected session changed. Nothing was sent.".into();
+            return;
+        };
+        if session.id != pending.session_id
+            || Path::new(&session.folder) != pending.folder
+            || self.live.generation != pending.generation
+            || self.live.run_revision != pending.run_revision
+            || session.draft.trim() != pending.draft
+            || self.mode != pending.mode
+        {
+            self.notice =
+                "The draft or session changed while preparing file context. Nothing was sent."
+                    .into();
+            return;
+        }
+        if self.workspace_closing() || self.workspace_allow_close() || self.management.is_some() {
+            self.notice = "File preparation cancelled; the draft is preserved.".into();
+            return;
+        }
+        self.dispatch_live_prompt(pending.prepared.unwrap(), pending.draft, pending.busy);
+    }
+
+    pub(super) fn cancel_attachment_send(&mut self) {
+        self.attachment_send.take();
+    }
+    pub(super) fn retry_live_commands(&mut self) {
+        if self.live.read_only
+            || !self.live.connected()
+            || !self.live.committed
+            || !matches!(self.live.phase, Phase::Ready | Phase::Busy)
+            || self
+                .live
+                .pending
+                .values()
+                .any(|pending| matches!(pending, Pending::Commands))
+        {
+            return;
+        }
+        self.live.commands_loaded = false;
+        self.live.commands.clear();
+        self.live.commands_error = None;
+        self.live.commands_requested = true;
+        if let Err(error) = self.request_live(json!({"type":"get_commands"}), Pending::Commands) {
+            self.live.commands_loaded = true;
+            self.live.commands_error = Some(error.clone());
+            self.notice = format!(
+                "PI slash-command discovery failed; you can still type commands manually. {error}"
+            );
+        }
+    }
+
     pub(super) fn stop_live(&mut self) {
+        self.cancel_attachment_send();
         if self.live.phase != Phase::Busy {
             return;
         }
@@ -316,6 +530,7 @@ impl HarnessApp {
         }
     }
     fn live_error(&mut self, error: String) {
+        self.cancel_attachment_send();
         self.workspace_changed();
         let index = self.live.binding.unwrap_or(self.active);
         self.sessions[index].last_run_error = true;
@@ -323,6 +538,7 @@ impl HarnessApp {
         for (_, pending) in self.live.pending.drain() {
             if let Pending::Prompt {
                 text,
+                wire_text,
                 after_message,
                 ..
             } = pending
@@ -331,7 +547,9 @@ impl HarnessApp {
                     .get(after_message..)
                     .unwrap_or_default()
                     .iter()
-                    .any(|message| message.user && message.text == text)
+                    .any(|message| {
+                        message.user && (message.text == text || message.text == wire_text)
+                    })
             {
                 self.sessions[index].recovered.push(text);
             }
@@ -377,6 +595,16 @@ impl HarnessApp {
                 }
                 Event::Record(record) => self.consume_live(record),
                 Event::Diagnostic(text) => self.live.diagnostics = text,
+                Event::RequestTimeout { id, command } => {
+                    if command == "get_commands"
+                        && matches!(self.live.pending.remove(&id), Some(Pending::Commands))
+                    {
+                        self.live.commands_loaded = true;
+                        let error = "PI slash-command discovery timed out. You can still type commands manually.".to_owned();
+                        self.live.commands_error = Some(error.clone());
+                        self.notice = error;
+                    }
+                }
                 Event::Fault(error) => self.live_error(error),
                 Event::Exited { code, requested } => {
                     self.clear_tool_activity();
@@ -457,6 +685,7 @@ impl HarnessApp {
         match record["type"].as_str().unwrap_or_default() {
             "response" => self.live_response(&record),
             "agent_start" => {
+                self.live.run_revision = self.live.run_revision.wrapping_add(1);
                 if !matches!(self.live.phase, Phase::Error | Phase::Disconnecting) {
                     self.live.phase = Phase::Busy;
                     self.sessions[self.active].last_run_error = false;
@@ -464,6 +693,7 @@ impl HarnessApp {
                 }
             }
             "agent_settled" => {
+                self.live.run_revision = self.live.run_revision.wrapping_add(1);
                 self.clear_tool_activity();
                 self.running = None;
                 if !matches!(self.live.phase, Phase::Disconnecting | Phase::Error) {
@@ -494,7 +724,13 @@ impl HarnessApp {
                         && self.sessions[self.active].messages.is_empty()
                         && !self.sessions[self.active].title_locked
                     {
-                        self.sessions[self.active].title = text.chars().take(36).collect();
+                        let original = self
+                            .live
+                            .attachment_recovery
+                            .iter()
+                            .find(|(wire, _)| wire == &text)
+                            .map_or(text.as_str(), |(_, draft)| draft.as_str());
+                        self.sessions[self.active].title = original.chars().take(36).collect();
                         self.sessions[self.active].title_locked = true;
                     }
                     self.live.message_index = Some(self.sessions[self.active].messages.len());
@@ -566,7 +802,13 @@ impl HarnessApp {
                     self.notice = record["message"].as_str().unwrap_or_default().to_owned()
                 }
                 Some("set_editor_text") => {
-                    let text = record["text"].as_str().unwrap_or_default();
+                    let returned = record["text"].as_str().unwrap_or_default();
+                    let text = self
+                        .live
+                        .attachment_recovery
+                        .iter()
+                        .find(|(wire, _)| wire == returned)
+                        .map_or(returned, |(_, draft)| draft.as_str());
                     if self.sessions[self.active].draft.is_empty() {
                         self.sessions[self.active].draft = text.into();
                     } else {
@@ -777,7 +1019,13 @@ impl HarnessApp {
                 .flatten()
                 .filter_map(Value::as_str)
             {
-                self.sessions[self.active].recovered.push(text.into());
+                let recovered = self
+                    .live
+                    .attachment_recovery
+                    .iter()
+                    .find(|(wire, _)| wire == text)
+                    .map_or(text, |(_, draft)| draft.as_str());
+                self.sessions[self.active].recovered.push(recovered.into());
             }
         }
         // Only queue_update owns the current snapshot. A newer item may have arrived
@@ -805,6 +1053,12 @@ impl HarnessApp {
                     self.live.phase = Phase::Ready;
                 }
                 self.notice = error;
+            } else if matches!(pending, Pending::Commands) {
+                self.live.commands_loaded = true;
+                self.live.commands_error = Some(error.clone());
+                self.notice = format!(
+                    "PI slash-command discovery failed; you can still type commands manually. {error}"
+                );
             } else if matches!(
                 pending,
                 Pending::SetModel | Pending::SetThinking | Pending::ClearQueue
@@ -832,6 +1086,7 @@ impl HarnessApp {
                     self.running = None;
                     self.live.phase = Phase::Ready;
                     self.refresh_live("get_state");
+                    self.retry_live_commands();
                 }
             }
             Pending::ClearStop => {
@@ -858,6 +1113,18 @@ impl HarnessApp {
                 self.refresh_live("get_session_stats");
             }
             Pending::SetThinking => self.refresh_live("get_state"),
+            Pending::Commands => match pi::commands::parse_catalog(data) {
+                Ok(commands) => {
+                    self.live.commands = commands;
+                    self.live.commands_error = None;
+                    self.live.commands_loaded = true;
+                }
+                Err(error) => {
+                    self.live.commands_error = Some(error.into());
+                    self.live.commands_loaded = true;
+                    self.notice = format!("{error} You can still type PI commands manually.");
+                }
+            },
         }
         if !self.live.committed
             && self.live.phase != Phase::Error
@@ -883,6 +1150,18 @@ impl HarnessApp {
                 self.live.model,
                 self.live.models.len()
             );
+            if !self.live.read_only && !self.live.commands_requested {
+                self.live.commands_requested = true;
+                if let Err(error) =
+                    self.request_live(json!({"type":"get_commands"}), Pending::Commands)
+                {
+                    self.live.commands_loaded = true;
+                    self.live.commands_error = Some(error.clone());
+                    self.notice = format!(
+                        "PI slash-command discovery failed; you can still type commands manually. {error}"
+                    );
+                }
+            }
         }
     }
     pub(super) fn choose_live_model(&mut self, provider: &str, model_id: &str) {
@@ -1180,9 +1459,13 @@ impl HarnessApp {
 }
 
 #[cfg(test)]
+#[path = "live/autocomplete_tests.rs"]
+mod autocomplete_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    fn fake_app(case: &str) -> HarnessApp {
+    pub(super) fn fake_app(case: &str) -> HarnessApp {
         let ctx = egui::Context::default();
         let mut app = HarnessApp::live(&ctx);
         app.pi_path = format!("{}/tests/fixtures/fake-pi.mjs", env!("CARGO_MANIFEST_DIR"));
@@ -1194,7 +1477,7 @@ mod tests {
         pump(&mut app, |app| app.live.ready());
         app
     }
-    fn pump(app: &mut HarnessApp, predicate: impl Fn(&HarnessApp) -> bool) {
+    pub(super) fn pump(app: &mut HarnessApp, predicate: impl Fn(&HarnessApp) -> bool) {
         let ctx = egui::Context::default();
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
@@ -1908,6 +2191,7 @@ mod tests {
             "new".into(),
             Pending::Prompt {
                 text: "Same task".into(),
+                wire_text: "Same task".into(),
                 during_run: false,
                 after_message: 1,
             },
@@ -1915,6 +2199,25 @@ mod tests {
         app.live_error("Connection lost".into());
         assert_eq!(app.sessions[0].recovered, vec!["Same task"]);
     }
+    #[test]
+    fn expanded_attachment_history_prevents_duplicate_reference_recovery() {
+        let mut app = HarnessApp::live(&egui::Context::default());
+        app.sessions[0]
+            .messages
+            .push(Message::new(true, "Review expanded file context"));
+        app.live.pending.insert(
+            "attachment".into(),
+            Pending::Prompt {
+                text: "Review @[\"src/a.rs\"]".into(),
+                wire_text: "Review expanded file context".into(),
+                during_run: false,
+                after_message: 0,
+            },
+        );
+        app.live_error("Connection lost".into());
+        assert!(app.sessions[0].recovered.is_empty());
+    }
+
     #[test]
     fn rejecting_followup_does_not_end_the_existing_run() {
         let mut app = HarnessApp::live(&egui::Context::default());
@@ -1924,6 +2227,7 @@ mod tests {
             "next".into(),
             Pending::Prompt {
                 text: "Next".into(),
+                wire_text: "Expanded Next".into(),
                 during_run: true,
                 after_message: 0,
             },

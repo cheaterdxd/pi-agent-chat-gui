@@ -51,6 +51,16 @@ input.on('line',line=>{
    respond(usage);
   } else respond({tokens:{total:12},cost:0,contextUsage:{tokens:12,contextWindow:1000,percent:1.2}});
   break;
+ case 'get_commands':
+  if(mode==='commands-timeout')break;
+  if(mode==='commands-malformed'){respond({commands:'invalid'});break;}
+  if(mode==='commands-error'){send({id:request.id,type:'response',command:request.type,success:false,error:'Fixture command catalog unavailable'});break;}
+  respond({commands:[
+   {name:'skill:fixture',description:'Synthetic skill entry',source:'skill',sourceInfo:{path:'fixture-only'}},
+   {name:'prompt-fixture',description:'Synthetic prompt template',source:'prompt'},
+   {name:'fixture-action',description:'Synthetic extension action',source:'extension'},
+   {name:'skill:fixture',description:'Duplicate ignored by GUI',source:'skill'}
+  ]});break;
  case 'prompt':
   if(mode==='reject'){send({id:request.id,type:'response',command:'prompt',success:false,error:'Fixture rejected input'});break;}
   if(mode==='crash'){process.stderr.write('Fixture diagnostic tail\n');process.exit(7);break;}

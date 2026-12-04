@@ -1,6 +1,10 @@
-use std::time::{Duration, Instant};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 mod command_palette;
+mod composer_autocomplete;
 mod context_meter;
 mod live;
 mod management;
@@ -26,6 +30,8 @@ pub struct HarnessApp {
     preview: bool,
     persistence: Option<persistence::Persistence>,
     live: live::Live,
+    autocomplete: composer_autocomplete::ComposerAutocomplete,
+    attachment_send: Option<PendingAttachmentSend>,
     sessions: Vec<Session>,
     projects: Vec<Project>,
     profiles: Vec<HarnessProfile>,
@@ -63,6 +69,18 @@ pub struct HarnessApp {
     notice_details: bool,
 }
 
+struct PendingAttachmentSend {
+    session_id: String,
+    folder: std::path::PathBuf,
+    generation: u64,
+    run_revision: u64,
+    draft: String,
+    mode: SendMode,
+    busy: bool,
+    job: crate::file_search::ResolveJob,
+    prepared: Option<String>,
+}
+
 impl HarnessApp {
     pub fn new(ctx: &egui::Context) -> Self {
         theme::apply(ctx, false);
@@ -76,6 +94,8 @@ impl HarnessApp {
             preview: true,
             persistence: None,
             live: live::Live::default(),
+            autocomplete: composer_autocomplete::ComposerAutocomplete::default(),
+            attachment_send: None,
             sessions,
             projects,
             profiles: demo::profiles(),
@@ -471,20 +491,42 @@ impl HarnessApp {
 
     fn composer(&mut self, ui: &mut egui::Ui) {
         ui.add_space(8.0);
-        let mut send = false;
+        let ctx = ui.ctx().clone();
         let input_id = ui.make_persistent_id(("message-draft", self.active));
-        let focused = ui.memory(|memory| memory.has_focus(input_id));
+        let ime_owns_keys = ctx.input(|input| self.autocomplete.ime_owns_keys(&input.events));
+        let completion_enabled = !self.preview
+            && !self.settings
+            && self.management.is_none()
+            && !self.palette.open
+            && !self.setup_expanded
+            && self.live.dialog.is_none();
+        if !completion_enabled {
+            self.autocomplete.close();
+        }
+        if completion_enabled {
+            let session = &self.sessions[self.active];
+            self.autocomplete
+                .set_workspace(&session.id, Path::new(&session.folder));
+            if !ime_owns_keys {
+                self.autocomplete_keys(&ctx, input_id);
+            }
+        }
+
+        let mut send = false;
+        let mut input_rect = egui::Rect::NOTHING;
+        let mut cursor_char = None;
+        let focused_before = ui.memory(|memory| memory.has_focus(input_id));
         Frame::new()
             .fill(theme::paper(self.dark))
             .stroke(Stroke::new(
-                if focused { 2.0_f32 } else { 1.0_f32 },
-                if focused {
+                if focused_before { 2.0_f32 } else { 1.0_f32 },
+                if focused_before {
                     theme::foreground(theme::ACCENT, self.dark)
                 } else {
                     theme::line(self.dark)
                 },
             ))
-            .corner_radius(10)
+            .corner_radius(theme::CONTROL_RADIUS)
             .inner_margin(12)
             .show(ui, |ui| {
                 let label = ui
@@ -509,14 +551,23 @@ impl HarnessApp {
                     .hint_text("Describe the task you want the agent to do…")
                     .desired_rows(2)
                     .desired_width(f32::INFINITY)
+                    .min_size(Vec2::new(ui.available_width(), 48.0))
                     .frame(false);
-                let response = ui
-                    .add_sized([ui.available_width(), 48.0], edit)
-                    .labelled_by(label.id);
+                let output = edit.show(ui);
+                let response = output.response.labelled_by(label.id);
+                input_rect = response.rect;
+                cursor_char = output
+                    .cursor_range
+                    .filter(|_| response.has_focus())
+                    .and_then(|range| {
+                        (range.primary.ccursor.index == range.secondary.ccursor.index)
+                            .then_some(range.primary.ccursor.index)
+                    });
                 if response.changed() {
                     self.workspace_changed();
                 }
                 if response.has_focus()
+                    && !ime_owns_keys
                     && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter))
                 {
                     send = true;
@@ -551,14 +602,20 @@ impl HarnessApp {
                                 self.stop_live();
                             }
                         }
+                        let send_enabled = self.attachment_send.is_none();
                         if ui
-                            .add(theme::primary(if self.mode == SendMode::FollowUp {
-                                "Add to queue"
-                            } else if self.preview {
-                                "Send preview"
-                            } else {
-                                "Send to PI"
-                            }))
+                            .add_enabled(
+                                send_enabled,
+                                theme::primary(if self.attachment_send.is_some() {
+                                    "Preparing files…"
+                                } else if self.mode == SendMode::FollowUp {
+                                    "Add to queue"
+                                } else if self.preview {
+                                    "Send preview"
+                                } else {
+                                    "Send to PI"
+                                }),
+                            )
                             .on_hover_text("Ctrl+Enter to send")
                             .clicked()
                         {
@@ -567,9 +624,348 @@ impl HarnessApp {
                         self.model_button(ui);
                     });
                 });
+                if self.attachment_send.is_some() && ui.button("Cancel file preparation").clicked()
+                {
+                    self.cancel_attachment_send();
+                    self.notice = "File preparation cancelled. Your draft is preserved.".into();
+                }
+                if !self.preview
+                    && let Ok(mentions) =
+                        crate::file_search::selected_mentions(&self.sessions[self.active].draft)
+                    && !mentions.is_empty()
+                {
+                    let mut remove = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for mention in &mentions {
+                            if ui
+                                .small_button(format!("Remove {}", mention.path))
+                                .on_hover_text(
+                                    "Remove this file reference; the file is not deleted.",
+                                )
+                                .clicked()
+                            {
+                                remove = Some((mention.start, mention.end));
+                            }
+                        }
+                    });
+                    if let Some((start, end)) = remove {
+                        self.sessions[self.active]
+                            .draft
+                            .replace_range(start..end, "");
+                        self.cancel_attachment_send();
+                        self.autocomplete.close();
+                        cursor_char = None;
+                        self.workspace_changed();
+                    }
+                }
             });
+
+        if completion_enabled && !ime_owns_keys {
+            let keep_open = self.autocomplete.popup_rect().is_some_and(|rect| {
+                ctx.input(|input| {
+                    input
+                        .pointer
+                        .hover_pos()
+                        .is_some_and(|pos| rect.contains(pos))
+                })
+            });
+            self.autocomplete.observe(
+                &self.sessions[self.active].draft,
+                cursor_char,
+                keep_open,
+                Instant::now(),
+            );
+            self.autocomplete.service_files(&ctx, Instant::now());
+            self.autocomplete_overlay(&ctx, input_rect, input_id);
+        }
         if send {
             self.submit();
+        }
+    }
+
+    fn autocomplete_keys(&mut self, ctx: &egui::Context, input_id: egui::Id) {
+        if !self.autocomplete.open
+            || !ctx.memory(|memory| memory.has_focus(input_id))
+            || self.settings
+            || self.management.is_some()
+            || self.palette.open
+            || self.setup_expanded
+        {
+            return;
+        }
+        let action = ctx.input_mut(|input| {
+            for (key, action) in [
+                (egui::Key::Escape, 0_u8),
+                (egui::Key::ArrowUp, 1),
+                (egui::Key::ArrowDown, 2),
+                (egui::Key::Tab, 3),
+                (egui::Key::Enter, 4),
+            ] {
+                if input.key_pressed(key) && input.consume_key(egui::Modifiers::NONE, key) {
+                    return Some(action);
+                }
+            }
+            None
+        });
+        match action {
+            Some(0) => self.autocomplete.dismiss(),
+            Some(1) => {
+                let count = self.autocomplete.item_count(&self.live.commands);
+                self.autocomplete.move_selection(false, count);
+            }
+            Some(2) => {
+                let count = self.autocomplete.item_count(&self.live.commands);
+                self.autocomplete.move_selection(true, count);
+            }
+            Some(3 | 4) => {
+                let count = self.autocomplete.item_count(&self.live.commands);
+                if count == 0 {
+                    if action == Some(3) {
+                        self.autocomplete.dismiss();
+                    }
+                    return;
+                }
+                let draft = &self.sessions[self.active].draft;
+                if let Some((replacement, cursor)) = self.autocomplete.replacement(
+                    draft,
+                    &self.live.commands,
+                    self.autocomplete.selected(),
+                ) {
+                    self.sessions[self.active].draft = replacement;
+                    self.workspace_changed();
+                    self.autocomplete.close();
+                    if let Some(mut state) = egui::text_edit::TextEditState::load(ctx, input_id) {
+                        state
+                            .cursor
+                            .set_char_range(Some(egui::text::CCursorRange::one(
+                                egui::text::CCursor::new(cursor),
+                            )));
+                        state.store(ctx, input_id);
+                    }
+                    ctx.memory_mut(|memory| memory.request_focus(input_id));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn autocomplete_overlay(
+        &mut self,
+        ctx: &egui::Context,
+        input_rect: egui::Rect,
+        input_id: egui::Id,
+    ) {
+        use composer_autocomplete::TriggerKind;
+        if !self.autocomplete.open {
+            self.autocomplete.set_popup_rect(None);
+            return;
+        }
+        let Some(trigger) = self.autocomplete.active.clone() else {
+            return;
+        };
+        let commands = if trigger.kind == TriggerKind::Slash {
+            self.autocomplete.commands(&self.live.commands)
+        } else {
+            Vec::new()
+        };
+        let files = if trigger.kind == TriggerKind::File {
+            self.autocomplete.files().to_vec()
+        } else {
+            Vec::new()
+        };
+        let count = if trigger.kind == TriggerKind::Slash {
+            commands.len()
+        } else {
+            files.len()
+        };
+        let screen_rect = ctx.screen_rect();
+        let width = input_rect
+            .width()
+            .min(620.0)
+            .min((screen_rect.width() - 16.0).max(1.0));
+        let height = 292.0_f32.min((screen_rect.height() - 16.0).max(1.0));
+        let min_x = screen_rect.left() + 8.0;
+        let max_x = (screen_rect.right() - width - 8.0).max(min_x);
+        let pos = egui::pos2(
+            input_rect.left().clamp(min_x, max_x),
+            (input_rect.top() - height - 6.0).max(screen_rect.top() + 8.0),
+        );
+        let scroll_to_selection = self.autocomplete.take_selection_scroll();
+        let pointer_moved = ctx.input(|input| input.pointer.delta() != Vec2::ZERO);
+        let mut chosen = None;
+        let mut retry_command_discovery = false;
+        let response = egui::Area::new(egui::Id::new("composer-autocomplete"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                ui.set_width(width);
+                Frame::new()
+                    .fill(theme::paper(self.dark))
+                    .stroke(Stroke::new(1.0_f32, theme::line(self.dark)))
+                    .corner_radius(theme::CONTROL_RADIUS)
+                    .inner_margin(8)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(if trigger.kind == TriggerKind::Slash {
+                                "PI commands"
+                            } else {
+                                "Session files"
+                            }).family(theme::semibold()));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new("↑ ↓ · Tab/Enter select · Esc close").size(10.0).color(theme::muted(self.dark)));
+                            });
+                        });
+                        ui.separator();
+                        if trigger.kind == TriggerKind::Slash {
+                            if !self.live.connected() {
+                                ui.label("Connect PI to discover commands. You can type commands manually while disconnected.");
+                            } else if self.live.read_only {
+                                let warning = theme::foreground(theme::AMBER, self.dark);
+                                let fill = if self.dark {
+                                    Color32::from_rgb(61, 52, 38)
+                                } else {
+                                    Color32::from_rgb(255, 247, 230)
+                                };
+                                Frame::new()
+                                    .fill(fill)
+                                    .stroke(Stroke::new(1.0_f32, warning))
+                                    .corner_radius(theme::CONTROL_RADIUS)
+                                    .inner_margin(8)
+                                    .show(ui, |ui| {
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new("Read-only connection")
+                                                    .family(theme::semibold())
+                                                    .color(warning),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new("PI command discovery is disabled for this connection.")
+                                                        .color(theme::ink(self.dark)),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new("You can still type a command manually.")
+                                                        .color(theme::muted(self.dark)),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                    });
+                            } else if !self.live.commands_loaded {
+                                ui.label("Loading PI command catalog… You can keep typing or send a command manually.");
+                            } else if let Some(error) = &self.live.commands_error {
+                                ui.add(egui::Label::new(RichText::new(error).color(theme::muted(self.dark))).wrap());
+                                ui.label("You can still type a command manually.");
+                                if ui.button("Retry command discovery").clicked() {
+                                    retry_command_discovery = true;
+                                }
+                            } else if commands.is_empty() {
+                                ui.label("No matching PI commands. Continue typing to send a command manually.");
+                            } else {
+                                egui::ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
+                                    for (index, command) in commands.iter().enumerate() {
+                                        let label = format!("/{}   ·   {}", command.name, command.source.label());
+                                        let response = ui.add_sized(
+                                            [ui.available_width(), 28.0],
+                                            theme::toggle(&label, index == self.autocomplete.selected()),
+                                        );
+                                        if response.hovered() && pointer_moved {
+                                            self.autocomplete.set_selected(index, count);
+                                        }
+                                        if scroll_to_selection && index == self.autocomplete.selected() {
+                                            response.scroll_to_me(Some(Align::Center));
+                                        }
+                                        if response.clicked()
+                                            && let Some(value) = self.autocomplete.replacement(
+                                                &self.sessions[self.active].draft,
+                                                &self.live.commands,
+                                                index,
+                                            ) {
+                                                chosen = Some(value);
+                                        }
+                                        if !command.description.is_empty() {
+                                            ui.add(egui::Label::new(
+                                                RichText::new(&command.description).size(11.0).color(theme::muted(self.dark)),
+                                            ).wrap());
+                                        }
+                                    }
+                                });
+                            }
+                            if self.live.connected() && !self.live.read_only && self.live.commands_loaded && self.live.commands_error.is_none()
+                                && ui.small_button("Refresh commands").clicked() {
+                                retry_command_discovery = true;
+                            }
+                        } else {
+                            match self.autocomplete.file_status() {
+                                crate::file_search::IndexStatus::Idle => { ui.label("Waiting to search this session's working folder…"); }
+                                crate::file_search::IndexStatus::Loading => { ui.label("Searching this session's working folder…"); }
+                                crate::file_search::IndexStatus::Failed(error) => {
+                                    ui.add(egui::Label::new(RichText::new(error).color(theme::muted(self.dark))).wrap());
+                                    if ui.button("Retry file search").clicked() {
+                                        self.autocomplete.retry_files();
+                                    }
+                                    ui.label("You can still type without attaching a file.");
+                                }
+                                crate::file_search::IndexStatus::Ready { truncated } => {
+                                    if *truncated {
+                                        ui.label("Search results are bounded; some files may be omitted.");
+                                    }
+                                    if files.is_empty() {
+                                        ui.label("No matching files. Keep typing or send without an attachment.");
+                                    } else {
+                                        egui::ScrollArea::vertical().max_height(190.0).show(ui, |ui| {
+                                            for (index, path) in files.iter().enumerate() {
+                                                let response = ui.add_sized(
+                                                    [ui.available_width(), 28.0],
+                                                    theme::toggle(path, index == self.autocomplete.selected()),
+                                                );
+                                                if response.hovered() && pointer_moved {
+                                                    self.autocomplete.set_selected(index, count);
+                                                }
+                                                if scroll_to_selection && index == self.autocomplete.selected() {
+                                                    response.scroll_to_me(Some(Align::Center));
+                                                }
+                                                if response.clicked()
+                                                    && let Some(value) = self.autocomplete.replacement(
+                                                        &self.sessions[self.active].draft,
+                                                        &self.live.commands,
+                                                        index,
+                                                    ) {
+                                                        chosen = Some(value);
+                                                }
+                                            }
+                                        });
+                                    }
+                                    ui.add(egui::Label::new(RichText::new("Send reads current file contents. PI stores sent context; GUI attachment recovery keeps references.").size(10.0).color(theme::muted(self.dark))).wrap());
+                                    if ui.small_button("Refresh file search").clicked() {
+                                        self.autocomplete.retry_files();
+                                    }
+                                }
+                            }
+                        }
+                    });
+            });
+        self.autocomplete
+            .set_popup_rect(Some(response.response.rect));
+        if retry_command_discovery {
+            self.retry_live_commands();
+        }
+        if let Some((draft, cursor)) = chosen {
+            self.sessions[self.active].draft = draft;
+            self.workspace_changed();
+            self.autocomplete.close();
+            if let Some(mut state) = egui::text_edit::TextEditState::load(ctx, input_id) {
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::one(
+                        egui::text::CCursor::new(cursor),
+                    )));
+                state.store(ctx, input_id);
+            }
+            ctx.memory_mut(|memory| memory.request_focus(input_id));
         }
     }
 }
@@ -596,6 +992,10 @@ impl eframe::App for HarnessApp {
         }
         if !self.preview && !self.workspace_loading() {
             self.poll_live(ctx);
+            if self.autocomplete.poll_files() {
+                ctx.request_repaint();
+            }
+            self.poll_attachment_send();
         }
         if self.preview
             && let Some((index, started)) = self.running
@@ -609,11 +1009,17 @@ impl eframe::App for HarnessApp {
             }
         }
         if self.workspace_closing() {
+            self.cancel_attachment_send();
+            self.autocomplete.close();
             self.workspace_close_screen(ctx);
             return;
         }
         let settings = self.workspace_settings();
         self.show(ctx);
+        if self.attachment_send.is_some() {
+            self.finish_attachment_send();
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
         if self.workspace_settings() != settings {
             self.workspace_changed();
         }

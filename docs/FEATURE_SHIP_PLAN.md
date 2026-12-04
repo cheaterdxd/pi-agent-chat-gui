@@ -6,6 +6,8 @@ Ngày chốt: **2/12/2026**. Người dùng đồng ý triển khai tuần tự 
 
 Người dùng tiếp tục yêu cầu build quản lý project/session đầy đủ hơn: rename/move session, confirmed GUI-only delete session/project và import hội thoại PI có sẵn. Bản bổ sung đã có source/checks/release, **sẵn sàng user review**, chưa nằm trong xác nhận F01–F08 phía dưới. Schema 3 giữ title lock và strict migrate schema 1/2; thao tác structural/import chỉ khi PI ngắt hoàn toàn. Xem [phạm vi, artifact, evidence, raw-log limitation và checklist mới](SESSION_MANAGEMENT.md). Response header và Settings refinement trước đó có trong build mới, vẫn cần review riêng.
 
+**Lát cắt bổ sung — composer autocomplete (sẵn sàng review, chưa nghiệm thu):** `/` dùng PI `get_commands`; `@file` tìm theo session cwd và chỉ đọc nội dung khi bấm Send. 191 test/1 ignored, strict checks, locked release và native fixture review đã qua. Probe riêng installed PI 1.7.0 chạy offline/không session với agent-dir tạm và synthetic extension; `get_commands` metadata đúng, không prompt/model. End-to-end GUI với PI/resources của user và native IME/accessibility/DPI còn mở. Final hash/giới hạn ở [COMPOSER_AUTOCOMPLETE.md](COMPOSER_AUTOCOMPLETE.md) và receipt local.
+
 ## Cách bàn giao
 
 - Mỗi chức năng có phạm vi, tiêu chí nghiệm thu, kiểm thử và checkpoint riêng. Trạng thái phân biệt: **chờ**, **đang làm**, **sẵn sàng review** và **đã nghiệm thu**.

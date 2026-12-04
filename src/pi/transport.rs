@@ -17,6 +17,7 @@ pub(super) const MAX_RECORD: usize = 8 * 1024 * 1024;
 const MAILBOX_BYTES: usize = 16 * 1024 * 1024;
 const MAILBOX_RECORDS: usize = 2048;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
 
 type Queue = Arc<Mutex<Mailbox>>;
@@ -52,6 +53,7 @@ pub enum Event {
     Started { pid: u32, executable: String },
     Record(Value),
     Diagnostic(String),
+    RequestTimeout { id: String, command: String },
     Fault(String),
     Exited { code: Option<i32>, requested: bool },
 }
@@ -103,12 +105,32 @@ impl Bridge {
         self.serial += 1;
         let id = format!("g{}-{}", self.generation, self.serial);
         value["id"] = json!(id);
+        if serde_json::to_vec(&value)
+            .map_err(|error| error.to_string())?
+            .len()
+            + 1
+            > MAX_RECORD
+        {
+            return Err(
+                "The message exceeds PI's 8 MiB JSONL record limit; nothing was sent.".into(),
+            );
+        }
         self.commands.try_send(value).map_err(|_| {
             "PI command queue is full or disconnected; input was not sent.".to_string()
         })?;
         Ok(id)
     }
     pub fn reply(&self, value: Value) -> Result<(), String> {
+        if serde_json::to_vec(&value)
+            .map_err(|error| error.to_string())?
+            .len()
+            .saturating_add(1)
+            > MAX_RECORD
+        {
+            return Err(
+                "The message exceeds PI's 8 MiB JSONL record limit; nothing was sent.".into(),
+            );
+        }
         self.commands
             .try_send(value)
             .map_err(|_| "PI cannot accept the extension response.".to_owned())
@@ -334,6 +356,20 @@ fn supervise(
                         break;
                     }
                 }
+            }
+            if let Some((id, (name, _since))) = pending
+                .iter()
+                .find(|(_, (name, since))| {
+                    name == "get_commands" && since.elapsed() > DISCOVERY_TIMEOUT
+                })
+                .map(|(id, value)| (id.clone(), value.clone()))
+            {
+                pending.remove(&id);
+                output
+                    .lock()
+                    .unwrap()
+                    .push(Event::RequestTimeout { id, command: name }, 512);
+                ctx.request_repaint();
             }
             if let Some((name, _)) = pending
                 .values()

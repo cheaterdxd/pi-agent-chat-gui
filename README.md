@@ -6,7 +6,7 @@ PI GUI is a native, Windows-first workspace for the PI coding agent. It connects
 
 > Not another IDE. Not a bundled runtime. No pretend queue editing.
 
-[Architecture and design](docs/GUI_PROPOSAL.md) · [Current capabilities and limits](docs/COMPATIBILITY.md) · [Project/session management](docs/SESSION_MANAGEMENT.md) · [Queue recovery](docs/QUEUE_RECOVERY.md)
+[Architecture and design](docs/GUI_PROPOSAL.md) · [Current capabilities and limits](docs/COMPATIBILITY.md) · [Project/session management](docs/SESSION_MANAGEMENT.md) · [Queue recovery](docs/QUEUE_RECOVERY.md) · [Composer autocomplete](docs/COMPOSER_AUTOCOMPLETE.md)
 
 ![PI GUI in disconnected live mode](docs/screenshots/chat-rework-live-light.png)
 
@@ -29,6 +29,7 @@ PI GUI is a native, Windows-first workspace for the PI coding agent. It connects
 - Search session/project metadata and organize sessions without changing PI's underlying session order.
 - Inspect both queue lanes, clear them with confirmation, and manually restore PI-returned text to the composer.
 - Choose a model and supported thinking level from PI's live catalog. Provider authentication and live configuration remain PI-owned.
+- Complete PI slash commands from `get_commands` and search `@file` names in the active session's working folder; selected files are read only when explicitly sent. See [composer autocomplete and its limits](docs/COMPOSER_AUTOCOMPLETE.md).
 
 See [current compatibility and acceptance boundaries](docs/COMPATIBILITY.md) and the [feature ship plan](docs/FEATURE_SHIP_PLAN.md). This is an alpha project; several UI, platform, and real-PI acceptance checks remain open.
 
@@ -113,6 +114,7 @@ Contributions should preserve the ownership, queue-recovery, and persistence bou
 - [Session management and import](docs/SESSION_MANAGEMENT.md)
 - [Workspace persistence](docs/GUI_PERSISTENCE.md)
 - [Queue recovery](docs/QUEUE_RECOVERY.md)
+- [Composer autocomplete](docs/COMPOSER_AUTOCOMPLETE.md)
 - [Transcript reading](docs/TRANSCRIPT_READING.md) and [performance](docs/TRANSCRIPT_PERFORMANCE.md)
 - [Tool timeline](docs/TOOL_TIMELINE.md)
 - [Context meter](docs/CONTEXT_METER.md)

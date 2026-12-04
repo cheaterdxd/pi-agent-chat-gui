@@ -22,6 +22,7 @@ pub fn content_text(value: &Value) -> String {
         .unwrap_or_default()
 }
 
+pub(crate) mod commands;
 mod queue;
 mod tools;
 pub use queue::{QueueLane, QueuedInput, queue_snapshot};
