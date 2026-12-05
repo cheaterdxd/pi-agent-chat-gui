@@ -28,6 +28,10 @@ input.on('close',()=>process.exit(0));
 input.on('line',line=>{
  const request=JSON.parse(line);
  const respond=data=>send({id:request.id,type:'response',command:request.type,success:true,data});
+ if(mode==='record-limits') {
+  respond({recordBytes:Buffer.byteLength(line,'utf8')+1,textBytes:Buffer.byteLength(request.message??request.text??'','utf8')});
+  return;
+ }
  switch(request.type){
  case 'get_state': respond({model:{provider:'fixture',id:modelId},thinkingLevel,isStreaming:streaming});break;
  case 'get_messages': respond({messages:mode==='long-history' ? Array.from({length:10000},(_,index)=>({role:index%2===0 ? 'user' : 'assistant',content:[{type:'text',text:`Synthetic history ${index}: Giữ vị trí đọc.\n${'Variable height fixture only.\n'.repeat(index%7+1)}`}]})) : mode==='tools' ? toolHistory : []});break;

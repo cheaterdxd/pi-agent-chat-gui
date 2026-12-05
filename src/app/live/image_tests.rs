@@ -4,6 +4,14 @@ use super::tests::{fake_app, pump};
 fn attach(app: &mut HarnessApp, id: u64) -> String {
     let image =
         crate::image_paste::encode_rgba(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 255]).unwrap();
+    attach_image(app, id, image)
+}
+
+fn attach_image(
+    app: &mut HarnessApp,
+    id: u64,
+    image: crate::image_paste::ClipboardImage,
+) -> String {
     let payload = image.base64.clone();
     let texture = egui::Context::default().load_texture(
         format!("test-image-{id}"),
@@ -41,6 +49,70 @@ fn image_prompt_sends_actual_png_payload_and_keeps_transcript_marker() {
             .text
             .contains("1 image(s); mime=image/png")
     );
+    assert!(
+        app.sessions[0].messages[1]
+            .text
+            .contains(&format!("data={payload}"))
+    );
+}
+
+#[test]
+fn image_prompt_larger_than_one_mib_reaches_pi_with_its_original_payload() {
+    let mut noise = 0x1234_5678_u32;
+    let rgba = (0..640 * 480 * 4)
+        .map(|_| {
+            noise ^= noise << 13;
+            noise ^= noise >> 17;
+            noise ^= noise << 5;
+            noise as u8
+        })
+        .collect();
+    let image = crate::image_paste::encode_rgba(640, 480, rgba).unwrap();
+    assert!(image.png.len() > 1024 * 1024);
+    let mut app = fake_app("images");
+    let payload = attach_image(&mut app, 9, image);
+    app.sessions[0].draft = "Describe this synthetic large image".into();
+    app.submit_live();
+    pump(&mut app, |app| {
+        app.live.ready() && app.live.pending.is_empty() && app.sessions[0].messages.len() == 2
+    });
+    assert!(app.sessions[0].draft.is_empty());
+    assert!(app.composer_images.is_empty());
+    assert_eq!(app.sessions[0].messages[0].image_count, 1);
+    assert!(
+        app.sessions[0].messages[1]
+            .text
+            .contains(&format!("mime=image/png; data={payload}"))
+    );
+}
+
+#[test]
+fn oversize_image_prompt_preserves_draft_and_images_and_allows_a_manual_retry() {
+    let mut app = fake_app("images");
+    let payload = attach(&mut app, 10);
+    let draft = "x".repeat(crate::pi::MAX_JSONL_RECORD_BYTES);
+    app.sessions[0].draft = draft.clone();
+    app.submit_live();
+    assert!(app.live.ready());
+    assert!(app.running.is_none());
+    assert!(app.sessions[0].draft == draft);
+    assert!(app.sessions[0].recovered.is_empty());
+    assert!(app.sessions[0].messages.is_empty());
+    assert_eq!(app.composer_images[&app.sessions[0].id][0].id, 10);
+    assert_eq!(
+        app.composer_images[&app.sessions[0].id][0].base64.as_ref(),
+        payload
+    );
+    assert!(app.live.pending.is_empty());
+    assert!(app.notice.contains("8 MiB"));
+
+    app.sessions[0].draft = "Retry the preserved image with a shorter prompt".into();
+    app.submit_live();
+    pump(&mut app, |app| {
+        app.live.ready() && app.live.pending.is_empty() && app.sessions[0].messages.len() == 2
+    });
+    assert!(app.composer_images.is_empty());
+    assert_eq!(app.sessions[0].messages[0].image_count, 1);
     assert!(
         app.sessions[0].messages[1]
             .text

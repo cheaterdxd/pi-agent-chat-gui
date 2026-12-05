@@ -115,6 +115,30 @@ fn attachment_wire_contains_context_but_queue_recovery_keeps_only_references() {
 }
 
 #[test]
+fn file_context_larger_than_one_mib_reaches_pi_without_closing_the_connection() {
+    let fixture = Fixture::new();
+    let contents = "x".repeat(crate::file_search::MAX_FILE_BYTES);
+    std::fs::write(fixture.0.join("note.txt"), &contents).unwrap();
+    let mut app = fake_app("hold");
+    app.sessions[0].draft = "Start synthetic run".into();
+    app.submit_live();
+    pump(&mut app, |app| app.live.pending.is_empty());
+    fixture.bind(&mut app);
+    app.mode = SendMode::FollowUp;
+    app.submit_live();
+    prepare_files(&mut app);
+    app.finish_attachment_send();
+    pump(&mut app, |app| {
+        app.sessions[0].queue.len() == 1 && app.live.pending.is_empty()
+    });
+    let wire = &app.sessions[0].queue[0].text;
+    assert!(wire.len() > 1024 * 1024);
+    assert!(wire.contains(&contents));
+    assert!(app.sessions[0].draft.is_empty());
+    assert!(app.running.is_some());
+}
+
+#[test]
 fn attachment_preparation_rejects_draft_cwd_generation_run_and_mode_changes() {
     for change in 0..5 {
         let fixture = Fixture::new();

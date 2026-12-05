@@ -1,4 +1,4 @@
-use super::transport::read_records;
+use super::{MAX_JSONL_RECORD_BYTES, transport::read_records};
 use serde_json::json;
 use std::io::{self, Read};
 
@@ -253,12 +253,108 @@ fn malformed_and_truncated_records_fail_closed() {
 }
 #[test]
 fn oversize_record_has_a_hard_limit() {
-    let bytes = vec![b'x'; super::transport::MAX_RECORD + 1];
+    let bytes = vec![b'x'; MAX_JSONL_RECORD_BYTES + 1];
     assert!(
         read_records(bytes.as_slice(), |_| true)
             .unwrap_err()
             .contains("8 MiB")
     );
+}
+
+#[test]
+fn outgoing_requests_use_the_full_record_limit_and_reject_oversize_without_disconnect() {
+    let mut bridge = super::Bridge::start(
+        47,
+        || Ok(fake_launch("record-limits")),
+        eframe::egui::Context::default(),
+    );
+    wait_for(&mut bridge, |event| {
+        matches!(event, super::Event::Started { .. })
+    });
+    let mut value = json!({"type":"prompt","id":"g47-1","message":""});
+    let overhead = serde_json::to_vec(&value).unwrap().len() + 1;
+    let text_bytes = MAX_JSONL_RECORD_BYTES - overhead;
+    value["message"] = "x".repeat(text_bytes).into();
+    let id = bridge.request(value).unwrap();
+    wait_for(&mut bridge, |event| {
+        matches!(event, super::Event::Record(value)
+            if value["id"] == id && value["success"] == true
+                && value["data"]["recordBytes"] == MAX_JSONL_RECORD_BYTES
+                && value["data"]["textBytes"] == text_bytes)
+    });
+
+    let error = bridge
+        .request(json!({"type":"prompt","message":"x".repeat(text_bytes + 1)}))
+        .unwrap_err();
+    assert!(error.contains("8 MiB"));
+    let id = bridge.request(json!({"type":"get_state"})).unwrap();
+    wait_for(
+        &mut bridge,
+        |event| matches!(event, super::Event::Record(value) if value["id"] == id && value["success"] == true),
+    );
+}
+
+#[test]
+fn extension_responses_use_the_full_record_limit_and_reject_oversize_without_disconnect() {
+    let mut bridge = super::Bridge::start(
+        48,
+        || Ok(fake_launch("record-limits")),
+        eframe::egui::Context::default(),
+    );
+    wait_for(&mut bridge, |event| {
+        matches!(event, super::Event::Started { .. })
+    });
+    let mut value = json!({"type":"extension_ui_response","id":"large-dialog","text":""});
+    let overhead = serde_json::to_vec(&value).unwrap().len() + 1;
+    let text_bytes = MAX_JSONL_RECORD_BYTES - overhead;
+    value["text"] = "x".repeat(text_bytes).into();
+    bridge.reply(value).unwrap();
+    wait_for(&mut bridge, |event| {
+        matches!(event, super::Event::Record(value)
+            if value["id"] == "large-dialog" && value["success"] == true
+                && value["data"]["recordBytes"] == MAX_JSONL_RECORD_BYTES
+                && value["data"]["textBytes"] == text_bytes)
+    });
+
+    let error = bridge
+        .reply(json!({"type":"extension_ui_response","id":"large-dialog","text":"x".repeat(text_bytes + 1)}))
+        .unwrap_err();
+    assert!(error.contains("8 MiB"));
+    let id = bridge.request(json!({"type":"get_state"})).unwrap();
+    wait_for(
+        &mut bridge,
+        |event| matches!(event, super::Event::Record(value) if value["id"] == id && value["success"] == true),
+    );
+}
+
+#[test]
+fn jsonl_record_limit_counts_the_newline_and_accepts_the_exact_boundary() {
+    for newline in ["\n", "\r\n"] {
+        let mut value = json!({"type":"response","text":""});
+        let overhead = serde_json::to_vec(&value).unwrap().len() + newline.len();
+        value["text"] = "x".repeat(MAX_JSONL_RECORD_BYTES - overhead).into();
+        let mut record = serde_json::to_vec(&value).unwrap();
+        record.extend_from_slice(newline.as_bytes());
+        assert_eq!(record.len(), MAX_JSONL_RECORD_BYTES);
+        let mut received = 0;
+        read_records(record.as_slice(), |actual| {
+            assert!(actual == value);
+            received += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!(received, 1);
+
+        record.insert(record.len() - newline.len() - 2, b'x');
+        assert_eq!(record.len(), MAX_JSONL_RECORD_BYTES + 1);
+        assert!(
+            read_records(record.as_slice(), |_| panic!(
+                "oversize record reached consumer"
+            ))
+            .unwrap_err()
+            .contains("8 MiB")
+        );
+    }
 }
 
 #[test]
@@ -270,7 +366,7 @@ fn outgoing_extension_responses_obey_the_jsonl_record_limit() {
     );
     let value = serde_json::json!({
         "type": "extension_ui_response",
-        "text": "x".repeat(super::transport::MAX_RECORD)
+        "text": "x".repeat(MAX_JSONL_RECORD_BYTES)
     });
     assert!(bridge.reply(value).unwrap_err().contains("8 MiB"));
 }

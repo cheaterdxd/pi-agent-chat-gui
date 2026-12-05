@@ -1,4 +1,7 @@
-use super::launcher::{self, Launch};
+use super::{
+    MAX_JSONL_RECORD_BYTES,
+    launcher::{self, Launch},
+};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
@@ -13,7 +16,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) const MAX_RECORD: usize = 8 * 1024 * 1024;
 const MAILBOX_BYTES: usize = 16 * 1024 * 1024;
 const MAILBOX_RECORDS: usize = 2048;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -65,6 +67,7 @@ pub struct Envelope {
 /// Each instance owns exactly one process generation. A closed bridge never replays requests.
 pub struct Bridge {
     pub generation: u64,
+    // Only request/reply enqueue commands; both validate the complete JSONL record first.
     commands: SyncSender<Value>,
     events: Queue,
     stop: Arc<AtomicBool>,
@@ -105,32 +108,14 @@ impl Bridge {
         self.serial += 1;
         let id = format!("g{}-{}", self.generation, self.serial);
         value["id"] = json!(id);
-        if serde_json::to_vec(&value)
-            .map_err(|error| error.to_string())?
-            .len()
-            + 1
-            > MAX_RECORD
-        {
-            return Err(
-                "The message exceeds PI's 8 MiB JSONL record limit; nothing was sent.".into(),
-            );
-        }
+        validate_outgoing_record(&value)?;
         self.commands.try_send(value).map_err(|_| {
             "PI command queue is full or disconnected; input was not sent.".to_string()
         })?;
         Ok(id)
     }
     pub fn reply(&self, value: Value) -> Result<(), String> {
-        if serde_json::to_vec(&value)
-            .map_err(|error| error.to_string())?
-            .len()
-            .saturating_add(1)
-            > MAX_RECORD
-        {
-            return Err(
-                "The message exceeds PI's 8 MiB JSONL record limit; nothing was sent.".into(),
-            );
-        }
+        validate_outgoing_record(&value)?;
         self.commands
             .try_send(value)
             .map_err(|_| "PI cannot accept the extension response.".to_owned())
@@ -161,6 +146,20 @@ impl Drop for Bridge {
             let _ = worker.join();
         }
     }
+}
+
+fn validate_outgoing_record(value: &Value) -> Result<(), String> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|error| error.to_string())?
+        .len()
+        .saturating_add(1);
+    if bytes > MAX_JSONL_RECORD_BYTES {
+        return Err(format!(
+            "The message exceeds the GUI's {} MiB JSONL record limit; nothing was sent.",
+            MAX_JSONL_RECORD_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(())
 }
 
 /// Split only on LF; UTF-8 and U+2028/U+2029 can straddle arbitrary reads.
@@ -194,8 +193,12 @@ pub(super) fn read_records(
                 }
                 record.clear();
             } else {
-                if record.len() >= MAX_RECORD {
-                    return Err("PI JSONL record exceeded the 8 MiB limit.".into());
+                // Reserve one byte for this byte and one for the terminating LF.
+                if record.len().saturating_add(2) > MAX_JSONL_RECORD_BYTES {
+                    return Err(format!(
+                        "PI JSONL record exceeded the {} MiB limit.",
+                        MAX_JSONL_RECORD_BYTES / (1024 * 1024)
+                    ));
                 }
                 record.push(*byte);
             }
@@ -326,16 +329,6 @@ fn supervise(
             loop {
                 match commands.try_recv() {
                     Ok(value) => {
-                        if value.to_string().len() > 1024 * 1024 {
-                            output.lock().unwrap().push(
-                                Event::Fault(
-                                    "Command exceeds 1 MiB limit; it was not sent.".into(),
-                                ),
-                                1024,
-                            );
-                            faulted = true;
-                            break;
-                        }
                         let id = value["id"].as_str().unwrap_or_default().to_string();
                         let name = value["type"].as_str().unwrap_or_default().to_string();
                         if writer_tx.as_ref().unwrap().try_send(value).is_err() {

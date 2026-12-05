@@ -3,6 +3,9 @@ pub mod launcher;
 mod transport;
 pub use transport::{Bridge, Event};
 
+/// Maximum serialized UTF-8 JSONL record size, including its terminating LF.
+pub(crate) const MAX_JSONL_RECORD_BYTES: usize = 8 * 1024 * 1024;
+
 use serde_json::Value;
 
 pub fn content_image_count(value: &Value) -> usize {

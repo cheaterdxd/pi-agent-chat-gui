@@ -1,6 +1,6 @@
 # Dán ảnh vào composer
 
-**Checkpoint hiện tại: hoàn tất implementation và kiểm tra offline, sẵn sàng user review.** 207 test qua, một benchmark ignored; fmt, strict all-targets Clippy, locked release build và font check qua. Chưa nghiệm thu thao tác clipboard trên cửa sổ native hoặc gửi ảnh tới model thật. Lượt native review bị Windows `LockApp` chặn trước input, clipboard và capture; cửa sổ thử nghiệm đã đóng gracefully.
+**Checkpoint hiện tại: đã sửa giới hạn transport và kiểm tra offline, sẵn sàng user review.** 213 test qua, một benchmark ignored; fmt, strict all-targets Clippy, locked release build và font check qua. Request, extension response, inbound reader và bước chuẩn bị `@file` dùng chung giới hạn JSONL 8 MiB; đã bỏ chốt 1 MiB khiến command lớn bị từ chối muộn và đóng kết nối. Chưa nghiệm thu thao tác clipboard trên cửa sổ native hoặc gửi ảnh tới model thật. Lượt native review trước bị Windows `LockApp` chặn trước input, clipboard và capture; cửa sổ thử nghiệm đã đóng gracefully. Lượt sửa transport này chưa chạy native review mới.
 
 ## Cách dùng
 
@@ -17,6 +17,7 @@ Text clipboard tiếp tục dùng đường paste text hiện có. Windows chỉ
 
 - Tối đa **4 ảnh / 4 MiB PNG tổng cộng** cho mỗi draft. Mỗi ảnh cũng giới hạn 4 MiB PNG.
 - Tối đa **16 ảnh / 16 MiB PNG tổng cộng** trong các draft của GUI. Đây là giới hạn PNG, không phải toàn bộ RAM: base64, pixels tạm và textures có thêm chi phí.
+- Toàn bộ record gửi có giới hạn **8 MiB**, tính UTF-8 JSON đã serialize, request ID, text/file context, ảnh base64 và LF kết thúc. Hằng chung là `pi::MAX_JSONL_RECORD_BYTES`. Base64 tăng kích thước PNG khoảng một phần ba; 4 MiB PNG không đồng nghĩa 4 MiB record. Nếu vượt ngưỡng, từ chối trước enqueue, giữ nguyên draft/ảnh và kết nối để người dùng rút gọn rồi Send lại.
 - Mỗi cạnh không quá 8192 pixels và dữ liệu RGBA giải mã không quá 32 MiB. Các giới hạn áp dụng sau khi thư viện clipboard trả ảnh.
 - Worker đọc clipboard, encode PNG/base64 và tạo thumbnail tối đa 136×88, giữ tỷ lệ. Payload gửi giữ kích thước/pixels gốc; thumbnail không thay ảnh gửi đi.
 - **Ảnh trong draft chỉ ở RAM, mất khi đóng hoặc crash GUI.** Khay ảnh luôn có nhắc nhở. Workspace schema vẫn là 3; `workspace.json`, backup và recovered text không chứa PNG/base64 của draft. Sau restart cần paste lại ảnh, kể cả khi text đã được khôi phục.
@@ -38,6 +39,7 @@ Delete session/project chỉ xóa draft ảnh runtime cùng metadata GUI sau xá
 - `src/app/composer_images.rs`: draft theo session, kết quả bất đồng bộ, bounds toàn GUI và khay ảnh.
 - `src/single_instance/windows.rs`: subclass Ctrl+V theo focus, bounded request, repaint và teardown. Subclass ID riêng theo allocation; không import `GetWindowSubclass`, API không có trong `comctl32.dll` đang dùng ở môi trường kiểm tra.
 - `src/app/live.rs`: validation, actual `prompt.images`, acceptance và recovery.
+- `src/pi/mod.rs` và `src/pi/transport.rs`: hằng giới hạn record dùng chung, validation trước enqueue và reader có cùng cách tính framing.
 - `src/app/transcript.rs`: marker số ảnh từ live/history PI content.
 
 Đã qua:
@@ -50,9 +52,11 @@ cargo build --offline --locked --release
 node scripts/check-ui-fonts.mjs
 ```
 
-207 passed, 0 failed, 1 ignored. Tests dùng PNG tổng hợp và fake PI process, không credentials/model/network. Coverage gồm payload PNG/base64 thực trong RPC, ảnh-only/title, rejection/crash/manual recovery, Send trong lúc prepare, ACK chỉ gỡ ảnh đã submit, session switch/delete/stale result, bounds, aspect ratio/pixels gốc, focus/overlay guards, hai theme và layout 860×620/1440×900, remove bằng Enter. Snapshot serialization/restore kiểm tra không lưu payload hoặc trạng thái clipboard, restore disconnected. Hidden Win32-window regression kiểm tra focus invalidation và teardown; không thay nghiệm thu clipboard/UI visible.
+213 passed, 0 failed, 1 ignored. Tests dùng PNG tổng hợp và fake PI process, không credentials/model/network. Regression transport mới xác nhận request/extension response đúng 8 MiB tới fixture, vượt một byte bị từ chối mà kết nối vẫn dùng được, inbound LF/CRLF tính cả framing, file context và PNG tổng hợp trên 1 MiB được giao nguyên nội dung. Prompt kèm ảnh vượt ngưỡng giữ draft/ảnh và cho retry thủ công. Coverage image còn gồm payload PNG/base64 thực trong RPC, ảnh-only/title, rejection/crash/manual recovery, Send trong lúc prepare, ACK chỉ gỡ ảnh đã submit, session switch/delete/stale result, bounds, aspect ratio/pixels gốc, focus/overlay guards, hai theme và layout 860×620/1440×900, remove bằng Enter. Snapshot serialization/restore kiểm tra không lưu payload hoặc trạng thái clipboard, restore disconnected. Hidden Win32-window regression kiểm tra focus invalidation và teardown; không thay nghiệm thu clipboard/UI visible.
 
-Artifact release hiện tại: `target/release/pi-harness-gui.exe`, **5.617.152 bytes**, SHA-256 **`7ed489a01eca6c7a296c628c367a6393d02f2c784dcbe1526c5d53b4ff4574b4`**. Native launch dùng bản copy đúng hash này, synthetic workspace và GUI storage riêng; chưa Connect PI trước khi foreground guard chặn. Không process GUI còn lại, không đọc/thay clipboard hoặc chụp screenshot. Local logs/report nằm dưới `.local`, không commit. Review executable cũ trong `target/ui-review` không phải artifact của checkpoint này.
+Artifact release sau sửa transport: `target/release/pi-harness-gui.exe`, **5.614.592 bytes**, SHA-256 **`44763b4083425bbbc0d9fe6a8a39ea26634b666d60a1240d3456f473586d30b2`**. Build thành công; chưa launch native hoặc gửi tới provider với artifact này.
+
+Lượt native review image trước dùng bản copy **5.617.152 bytes**, SHA-256 **`7ed489a01eca6c7a296c628c367a6393d02f2c784dcbe1526c5d53b4ff4574b4`**, synthetic workspace và GUI storage riêng; chưa Connect PI trước khi foreground guard chặn. Không process GUI còn lại sau lượt đó, không đọc/thay clipboard hoặc chụp screenshot. Local logs/report nằm dưới `.local`, không commit. Review executable cũ trong `target/ui-review` cũng không phải artifact sau sửa transport.
 
 ## Review còn mở
 

@@ -1,3 +1,4 @@
+use crate::pi::MAX_JSONL_RECORD_BYTES;
 use std::{
     collections::{HashSet, VecDeque},
     fs::{self, File, Metadata, OpenOptions},
@@ -17,7 +18,8 @@ const MAX_DEPTH: usize = 8;
 pub const MAX_ATTACHMENTS: usize = 8;
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
 const MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
-const MAX_RPC_RECORD_BYTES: usize = 8 * 1024 * 1024;
+// Leave room for final request metadata; Bridge validates the complete record before enqueue.
+const RPC_ENVELOPE_HEADROOM_BYTES: usize = 1024;
 const SKIP_DIRECTORIES: &[&str] = &[
     ".git",
     "node_modules",
@@ -481,10 +483,10 @@ fn resolve_prompt_cancelable(
         "message": &output,
     }))
     .map_err(|_| "File context could not be serialized safely.".to_owned())?;
-    if encoded.len().saturating_add(1024) > MAX_RPC_RECORD_BYTES {
+    if encoded.len().saturating_add(RPC_ENVELOPE_HEADROOM_BYTES) > MAX_JSONL_RECORD_BYTES {
         return Err(format!(
-            "The expanded message would exceed PI's {}-byte JSONL record limit.",
-            MAX_RPC_RECORD_BYTES
+            "The expanded message would exceed the GUI's {}-byte JSONL record limit.",
+            MAX_JSONL_RECORD_BYTES
         ));
     }
     Ok(output)
