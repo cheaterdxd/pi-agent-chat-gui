@@ -263,7 +263,7 @@ fn restore_resolves_stable_ids_after_reordering_and_stays_disconnected() {
 }
 
 #[test]
-fn snapshot_excludes_pi_history_queue_usage_credentials_and_catalog() {
+fn snapshot_excludes_pi_history_images_queue_usage_credentials_and_catalog() {
     let ctx = egui::Context::default();
     let mut app = HarnessApp::live(&ctx);
     app.sessions[0]
@@ -275,8 +275,31 @@ fn snapshot_excludes_pi_history_queue_usage_credentials_and_catalog() {
     app.sessions[0].live_model = Some("live model sentinel".into());
     app.transcripts
         .insert("reading state sentinel".into(), Default::default());
+    let image = crate::image_paste::encode_rgba(1, 1, vec![20, 40, 60, 255]).unwrap();
+    let image_payload = image.base64.clone();
+    let texture = ctx.load_texture(
+        "synthetic image sentinel",
+        image.thumbnail,
+        Default::default(),
+    );
+    app.composer_images.insert(
+        app.sessions[0].id.clone(),
+        vec![ComposerImage {
+            id: 1,
+            width: 1,
+            height: 1,
+            png: std::sync::Arc::from(image.png),
+            base64: std::sync::Arc::from(image.base64),
+            texture,
+        }],
+    );
+    app.image_paste_pending = Some("clipboard preparation sentinel".into());
     let bytes = serde_json::to_string(&app.workspace_snapshot()).unwrap();
     for excluded in [
+        image_payload.as_str(),
+        "composer_images",
+        "image_paste",
+        "clipboard preparation sentinel",
         "private transcript sentinel",
         "reading state sentinel",
         "transcripts",
@@ -296,6 +319,12 @@ fn snapshot_excludes_pi_history_queue_usage_credentials_and_catalog() {
             "unexpected persisted PI data: {excluded}"
         );
     }
+    let snapshot = Snapshot::decode(bytes.as_bytes()).unwrap();
+    let mut restored = HarnessApp::live(&ctx);
+    restored.restore_workspace(&snapshot, &ctx).unwrap();
+    assert!(restored.composer_images.is_empty());
+    assert!(restored.image_paste_pending.is_none());
+    assert!(!restored.live.connected() && restored.running.is_none());
 }
 
 #[test]

@@ -30,6 +30,7 @@ PI GUI is a native, Windows-first workspace for the PI coding agent. It connects
 - Inspect both queue lanes, clear them with confirmation, and manually restore PI-returned text to the composer.
 - Choose a model and supported thinking level from PI's live catalog. Provider authentication and live configuration remain PI-owned.
 - Complete PI slash commands from `get_commands` and search `@file` names in the active session's working folder; selected files are read only when explicitly sent. See [composer autocomplete and its limits](docs/COMPOSER_AUTOCOMPLETE.md).
+- Paste clipboard images into the live composer with **Ctrl+V** or its image button, preview/remove attachments, and send actual PNGs with an idle **New task**. Supports image-only messages; unaccepted images remain available for manual retry. [Image paste behavior and verification](docs/COMPOSER_IMAGES.md).
 
 See [current compatibility and acceptance boundaries](docs/COMPATIBILITY.md) and the [feature ship plan](docs/FEATURE_SHIP_PLAN.md). This is an alpha project; several UI, platform, and real-PI acceptance checks remain open.
 
@@ -77,6 +78,7 @@ The [live test report](docs/LIVE_TEST_REPORT.md) describes the scope of the orig
 - Workspace restore is disconnected. It does not resume a run or replay queued work. A missing PI conversation is reported; the GUI does not create a replacement PI conversation.
 - Session discovery starts only after you choose locations and request a scan. Import adds references and bounded metadata; it does not connect, send prompts, or execute tools.
 - Rename/move/delete/import require the run to be settled, PI fully disconnected, and GUI storage writable. Deletion removes GUI-side data, not PI files; copies may remain in GUI backups. Copy anything needed before confirming.
+- **Unsent images stay in memory and are lost when the GUI closes or crashes.** They are not saved with text drafts or recovered input. Limits are four images/4 MiB combined PNG per draft and sixteen images/16 MiB combined PNG across drafts. After prompt acceptance, PI owns image storage with its transcript.
 - Project trust is **not** a sandbox. A model can still have access to capabilities permitted by PI, the operating system, and the selected project resources.
 
 Read [GUI persistence and recovery](docs/GUI_PERSISTENCE.md), [session management](docs/SESSION_MANAGEMENT.md), and [PI's queue limitations](docs/QUEUE_RECOVERY.md) before using the app with valuable data.
@@ -85,6 +87,7 @@ Read [GUI persistence and recovery](docs/GUI_PERSISTENCE.md), [session managemen
 
 - One active PI run at a time; multiple sessions do not mean concurrent execution.
 - PI 1.7.0 does not expose per-item queue edit/delete/move. The supported fallback is whole-queue clear and explicit manual recovery.
+- Images are supported for idle **New task** only; image queues/steering and full sent-image rendering are unfinished. Offline image delivery/recovery checks pass; native clipboard interaction and real-provider image acceptance remain unverified.
 - Imported sessions must be connected to manually. Restore never auto-connects or resumes a task.
 - Portable PI, broad extension/MCP/resource compatibility, and compatibility across clean machines, GPUs, and high-DPI configurations have not been established.
 - Rust 1.89 is the declared minimum but has not yet been independently tested. Current validation has used a newer stable toolchain.
@@ -115,6 +118,7 @@ Contributions should preserve the ownership, queue-recovery, and persistence bou
 - [Workspace persistence](docs/GUI_PERSISTENCE.md)
 - [Queue recovery](docs/QUEUE_RECOVERY.md)
 - [Composer autocomplete](docs/COMPOSER_AUTOCOMPLETE.md)
+- [Clipboard image attachments](docs/COMPOSER_IMAGES.md)
 - [Transcript reading](docs/TRANSCRIPT_READING.md) and [performance](docs/TRANSCRIPT_PERFORMANCE.md)
 - [Tool timeline](docs/TOOL_TIMELINE.md)
 - [Context meter](docs/CONTEXT_METER.md)

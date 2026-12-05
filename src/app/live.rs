@@ -30,6 +30,7 @@ enum Pending {
         wire_text: String,
         during_run: bool,
         after_message: usize,
+        image_ids: Vec<u64>,
     },
     ClearStop,
     Abort,
@@ -271,10 +272,22 @@ impl HarnessApp {
     }
 
     fn validate_live_submission(&mut self, text: &str) -> Option<bool> {
-        if text.is_empty() {
+        if self.active_image_paste_pending() {
+            self.notice = "Wait for clipboard image preparation to finish, then send again. Your draft is preserved.".into();
+            return None;
+        }
+        let has_images = self
+            .composer_images
+            .get(&self.sessions[self.active].id)
+            .is_some_and(|images| !images.is_empty());
+        if text.is_empty() && !has_images {
             return None;
         }
         let busy = self.live.phase == Phase::Busy;
+        if has_images && busy {
+            self.notice = "Image attachments are supported on New task while PI is idle; remove them or wait for the active run. Your draft is preserved.".into();
+            return None;
+        }
         if !self.live.ready() && !busy {
             self.notice =
                 "Connect PI and wait until it is ready before sending. Your draft is preserved."
@@ -315,6 +328,26 @@ impl HarnessApp {
                 "PI run state changed while preparing the prompt. Review and send again.".into();
             return;
         }
+        let images = self
+            .composer_images
+            .get(&self.sessions[self.active].id)
+            .cloned()
+            .unwrap_or_default();
+        if !images.is_empty() && (busy || self.mode != SendMode::Message) {
+            self.notice = "Image attachments are supported only for a new task while PI is idle. Remove them or choose New task after the current run.".into();
+            return;
+        }
+        let image_ids = images.iter().map(|image| image.id).collect::<Vec<_>>();
+        let wire_images = images
+            .iter()
+            .map(|image| {
+                json!({
+                    "type": "image",
+                    "data": image.base64.as_ref(),
+                    "mimeType": "image/png"
+                })
+            })
+            .collect::<Vec<_>>();
         let kind = match self.mode {
             SendMode::Message => "prompt",
             SendMode::Steer => "steer",
@@ -340,8 +373,12 @@ impl HarnessApp {
             self.notice = "File recovery memory is full. Reconnect PI before attaching more files. Your draft is preserved.".into();
             return;
         }
+        let mut command = json!({"type":kind,"message":payload});
+        if !wire_images.is_empty() {
+            command["images"] = json!(wire_images);
+        }
         match self.request_live(
-            json!({"type":kind,"message":payload}),
+            command,
             Pending::Prompt {
                 // Recovery uses the visible draft reference, while deduplication
                 // also recognizes the expanded text PI may already have recorded.
@@ -349,6 +386,7 @@ impl HarnessApp {
                 wire_text: payload.clone(),
                 during_run: busy,
                 after_message: self.sessions[self.active].messages.len(),
+                image_ids,
             },
         ) {
             Ok(()) => {
@@ -542,6 +580,7 @@ impl HarnessApp {
                 after_message,
                 ..
             } = pending
+                && !text.is_empty()
                 && !self.sessions[index]
                     .messages
                     .get(after_message..)
@@ -730,13 +769,19 @@ impl HarnessApp {
                             .iter()
                             .find(|(wire, _)| wire == &text)
                             .map_or(text.as_str(), |(_, draft)| draft.as_str());
-                        self.sessions[self.active].title = original.chars().take(36).collect();
+                        self.sessions[self.active].title = if original.trim().is_empty()
+                            && pi::content_image_count(&message["content"]) > 0
+                        {
+                            "Image message".into()
+                        } else {
+                            original.chars().take(36).collect()
+                        };
                         self.sessions[self.active].title_locked = true;
                     }
                     self.live.message_index = Some(self.sessions[self.active].messages.len());
-                    self.sessions[self.active]
-                        .messages
-                        .push(Message::new(user, text));
+                    let mut entry = Message::new(user, text);
+                    entry.image_count = pi::content_image_count(&message["content"]);
+                    self.sessions[self.active].messages.push(entry);
                 }
             }
             "message_update" => {
@@ -782,10 +827,12 @@ impl HarnessApp {
                     }
                     if let Some(index) = self.live.message_index.take() {
                         self.sessions[self.active].messages[index].text = text;
+                        self.sessions[self.active].messages[index].image_count =
+                            pi::content_image_count(&message["content"]);
                     } else {
-                        self.sessions[self.active]
-                            .messages
-                            .push(Message::new(message["role"] == "user", text));
+                        let mut entry = Message::new(message["role"] == "user", text);
+                        entry.image_count = pi::content_image_count(&message["content"]);
+                        self.sessions[self.active].messages.push(entry);
                     }
                 }
             }
@@ -947,7 +994,9 @@ impl HarnessApp {
                         if let Some(error) = message["errorMessage"].as_str() {
                             text.push_str(&format!("\nPI error: {error}"));
                         }
-                        Some(Message::new(message["role"] == "user", text))
+                        let mut entry = Message::new(message["role"] == "user", text);
+                        entry.image_count = pi::content_image_count(&message["content"]);
+                        Some(entry)
                     })
                     .collect();
                 self.sessions[self.active].replace_messages(messages);
@@ -1046,7 +1095,9 @@ impl HarnessApp {
                 text, during_run, ..
             } = pending
             {
-                self.sessions[self.active].recovered.push(text);
+                if !text.is_empty() {
+                    self.sessions[self.active].recovered.push(text);
+                }
                 self.refresh_live("get_state");
                 if !during_run {
                     self.running = None;
@@ -1077,7 +1128,9 @@ impl HarnessApp {
                     self.load_live_data("get_session_stats", data);
                 }
             }
-            Pending::Prompt { .. } => {
+            Pending::Prompt { image_ids, .. } => {
+                let session_id = self.sessions[self.active].id.clone();
+                self.remove_composer_images(&session_id, &image_ids);
                 self.notice = format!(
                     "PI prompt disposition: {}",
                     data["disposition"].as_str().unwrap_or("accepted")
@@ -1461,6 +1514,9 @@ impl HarnessApp {
 #[cfg(test)]
 #[path = "live/autocomplete_tests.rs"]
 mod autocomplete_tests;
+#[cfg(test)]
+#[path = "live/image_tests.rs"]
+mod image_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2194,6 +2250,7 @@ mod tests {
                 wire_text: "Same task".into(),
                 during_run: false,
                 after_message: 1,
+                image_ids: vec![],
             },
         );
         app.live_error("Connection lost".into());
@@ -2212,6 +2269,7 @@ mod tests {
                 wire_text: "Review expanded file context".into(),
                 during_run: false,
                 after_message: 0,
+                image_ids: vec![],
             },
         );
         app.live_error("Connection lost".into());
@@ -2230,6 +2288,7 @@ mod tests {
                 wire_text: "Expanded Next".into(),
                 during_run: true,
                 after_message: 0,
+                image_ids: vec![],
             },
         );
         app.consume_live(json!({"type":"response","id":"next","success":false,"error":"Rejected"}));

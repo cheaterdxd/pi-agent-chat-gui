@@ -1,10 +1,17 @@
 use std::{
     cell::Cell,
     ffi::c_void,
-    io, ptr, thread,
+    io, ptr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+    },
+    thread,
     time::{Duration, Instant},
 };
 
+use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::{
     Foundation::{
@@ -12,20 +19,111 @@ use windows_sys::Win32::{
         WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     Security::{GetLengthSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser},
-    System::Threading::{
-        CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenProcessToken, ReleaseMutex,
-        WaitForSingleObject,
+    System::{
+        DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW},
+        Ole::{CF_BITMAP, CF_DIB, CF_DIBV5},
+        Threading::{
+            CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenProcessToken, ReleaseMutex,
+            WaitForSingleObject,
+        },
     },
-    UI::WindowsAndMessaging::{
-        EnumWindows, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GetPropW,
-        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, MB_ICONERROR, MB_OK,
-        MessageBoxW, RemovePropW, SW_RESTORE, SW_SHOW, SetForegroundWindow, SetPropW,
-        ShowWindowAsync,
+    UI::{
+        Input::KeyboardAndMouse::{
+            GetKeyState, VK_CONTROL, VK_ESCAPE, VK_K, VK_MENU, VK_SHIFT, VK_TAB, VK_V,
+        },
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        WindowsAndMessaging::{
+            EnumWindows, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GetPropW,
+            GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, MB_ICONERROR, MB_OK,
+            MessageBoxW, RemovePropW, SW_RESTORE, SW_SHOW, SetForegroundWindow, SetPropW,
+            ShowWindowAsync, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+            WM_POINTERDOWN, WM_RBUTTONDOWN, WM_XBUTTONDOWN,
+        },
     },
 };
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(3);
 const RETRY_INTERVAL: Duration = Duration::from_millis(25);
+
+struct ImagePasteHook {
+    composer_focused: Arc<AtomicBool>,
+    requests: SyncSender<()>,
+    repaint: egui::Context,
+    png_format: u32,
+}
+
+unsafe extern "system" fn image_paste_subclass(
+    hwnd: HWND,
+    message: u32,
+    wparam: usize,
+    lparam: LPARAM,
+    _subclass_id: usize,
+    reference: usize,
+) -> isize {
+    // SAFETY: reference points to the Box owned by WindowRegistration and
+    // the subclass is removed before that Box is dropped.
+    let hook = unsafe { &*(reference as *const ImagePasteHook) };
+    if matches!(
+        message,
+        WM_KILLFOCUS
+            | WM_LBUTTONDOWN
+            | WM_MBUTTONDOWN
+            | WM_RBUTTONDOWN
+            | WM_XBUTTONDOWN
+            | WM_POINTERDOWN
+    ) || (message == WM_KEYDOWN
+        && (matches!(wparam as u16, VK_TAB | VK_ESCAPE)
+            || (wparam == VK_K as usize && unsafe { GetKeyState(VK_CONTROL as i32) } < 0)))
+    {
+        // Native input may arrive before egui has rendered the changed focus.
+        // Re-enable only after the next frame confirms the composer still owns it.
+        hook.composer_focused.store(false, Ordering::Relaxed);
+    }
+    if message == WM_KEYDOWN
+        && wparam == VK_V as usize
+        && unsafe { GetKeyState(VK_CONTROL as i32) } < 0
+        && unsafe { GetKeyState(VK_MENU as i32) } >= 0
+        && unsafe { GetKeyState(VK_SHIFT as i32) } >= 0
+        && hook.composer_focused.load(Ordering::Relaxed)
+        && (unsafe { IsClipboardFormatAvailable(CF_DIB as u32) } != 0
+            || unsafe { IsClipboardFormatAvailable(CF_DIBV5 as u32) } != 0
+            || unsafe { IsClipboardFormatAvailable(CF_BITMAP as u32) } != 0
+            || (hook.png_format != 0
+                && unsafe { IsClipboardFormatAvailable(hook.png_format) } != 0))
+    {
+        if lparam & (1 << 30) == 0 {
+            let _ = hook.requests.try_send(());
+            hook.repaint.request_repaint();
+        }
+        return 0;
+    }
+    // SAFETY: preserve all messages not consumed by the composer image shortcut.
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+}
+
+fn image_paste_hook(
+    hwnd: HWND,
+    repaint: egui::Context,
+) -> (Arc<AtomicBool>, Receiver<()>, Option<Box<ImagePasteHook>>) {
+    let composer_focused = Arc::new(AtomicBool::new(false));
+    let (requests, receiver) = mpsc::sync_channel(1);
+    let hook = Box::new(ImagePasteHook {
+        composer_focused: Arc::clone(&composer_focused),
+        requests,
+        repaint,
+        // SAFETY: the registered format name is NUL-terminated; no clipboard
+        // data is read until an explicit request reaches the worker.
+        png_format: unsafe { RegisterClipboardFormatW(wide("PNG").as_ptr()) },
+    });
+    // SAFETY: hook data has a stable heap address and is retained until the
+    // subclass is removed. Failure leaves the explicit Paste image button usable.
+    let reference = (&*hook as *const ImagePasteHook) as usize;
+    // The allocation's address supplies a unique subclass ID even if Windows
+    // recycles the HWND while this registration remains alive.
+    let installed =
+        unsafe { SetWindowSubclass(hwnd, Some(image_paste_subclass), reference, reference) } != 0;
+    (composer_focused, receiver, installed.then_some(hook))
+}
 
 struct Handle(HANDLE);
 
@@ -100,8 +198,11 @@ impl Instance {
         let RawWindowHandle::Win32(handle) = handle.as_raw() else {
             return Err(io::Error::other("PI GUI did not create a Win32 window."));
         };
-        let registration =
-            WindowRegistration::new(handle.hwnd.get() as HWND, self.window_property.clone())?;
+        let registration = WindowRegistration::new(
+            handle.hwnd.get() as HWND,
+            self.window_property.clone(),
+            cc.egui_ctx.clone(),
+        )?;
         self.registered.set(true);
         Ok(registration)
     }
@@ -112,10 +213,13 @@ impl Instance {
 pub struct WindowRegistration {
     hwnd: HWND,
     property: Vec<u16>,
+    composer_focused: Arc<AtomicBool>,
+    image_paste_requests: Receiver<()>,
+    image_paste_hook: Option<Box<ImagePasteHook>>,
 }
 
 impl WindowRegistration {
-    fn new(hwnd: HWND, property: Vec<u16>) -> io::Result<Self> {
+    fn new(hwnd: HWND, property: Vec<u16>, repaint: egui::Context) -> io::Result<Self> {
         let mut pid = 0;
         // SAFETY: query only, with valid output storage. Never tag another PID.
         if unsafe { GetWindowThreadProcessId(hwnd, &mut pid) } == 0
@@ -128,21 +232,49 @@ impl WindowRegistration {
         if unsafe { SetPropW(hwnd, property.as_ptr(), pid as usize as HANDLE) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self { hwnd, property })
+        let (composer_focused, image_paste_requests, image_paste_hook) =
+            image_paste_hook(hwnd, repaint);
+        Ok(Self {
+            hwnd,
+            property,
+            composer_focused,
+            image_paste_requests,
+            image_paste_hook,
+        })
+    }
+
+    pub fn set_composer_focused(&self, focused: bool) {
+        self.composer_focused.store(focused, Ordering::Relaxed);
+    }
+
+    pub fn take_image_paste_requests(&self) -> usize {
+        let mut count = 0;
+        while let Ok(()) = self.image_paste_requests.try_recv() {
+            count += 1;
+        }
+        count
     }
 }
 
 impl Drop for WindowRegistration {
     fn drop(&mut self) {
         let mut pid = 0;
-        // SAFETY: all calls tolerate an already-destroyed HWND. Check PID and
-        // marker so a recycled HWND cannot remove another window's property.
+        // SAFETY: all calls tolerate an already-destroyed HWND. The allocation's
+        // address is a unique subclass ID, including on a recycled HWND.
         unsafe {
-            if GetWindowThreadProcessId(self.hwnd, &mut pid) != 0
-                && pid == GetCurrentProcessId()
-                && GetPropW(self.hwnd, self.property.as_ptr()) as usize == pid as usize
-            {
-                RemovePropW(self.hwnd, self.property.as_ptr());
+            if GetWindowThreadProcessId(self.hwnd, &mut pid) != 0 && pid == GetCurrentProcessId() {
+                if let Some(hook) = self.image_paste_hook.as_ref() {
+                    let id = (&**hook as *const ImagePasteHook) as usize;
+                    if RemoveWindowSubclass(self.hwnd, Some(image_paste_subclass), id) == 0 {
+                        // A still-installed callback must never outlive its data.
+                        if let Some(hook) = self.image_paste_hook.take() {
+                            let _ = Box::leak(hook);
+                        }
+                    }
+                }
+                if GetPropW(self.hwnd, self.property.as_ptr()) as usize == pid as usize {
+                    RemovePropW(self.hwnd, self.property.as_ptr());
+                }
             }
         }
     }

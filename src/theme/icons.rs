@@ -14,6 +14,7 @@ pub enum Icon {
     Moon,
     Close,
     Copy,
+    Image,
 }
 
 pub fn icon_id(key: &str) -> egui::Id {
@@ -180,6 +181,20 @@ fn paint_icon(ui: &Ui, icon: Icon, center: Pos2, color: Color32, fill: Color32) 
                 stroke,
                 egui::StrokeKind::Inside,
             );
+        }
+        Icon::Image => {
+            outline((-9.0, -7.0), (9.0, 7.0));
+            painter.circle_filled(point(4.0, -3.0), 1.4, color);
+            painter.add(egui::Shape::line(
+                vec![
+                    point(-7.0, 4.0),
+                    point(-2.0, -1.0),
+                    point(1.0, 2.0),
+                    point(4.0, -1.0),
+                    point(7.0, 3.0),
+                ],
+                stroke,
+            ));
         }
     }
 }

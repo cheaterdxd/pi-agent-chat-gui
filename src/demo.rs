@@ -159,6 +159,7 @@ pub struct Message {
     pub id: u64,
     pub user: bool,
     pub text: String,
+    pub image_count: usize,
 }
 impl Message {
     pub fn new(user: bool, text: impl Into<String>) -> Self {
@@ -168,6 +169,7 @@ impl Message {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             user,
             text: text.into(),
+            image_count: 0,
         }
     }
 }
@@ -238,7 +240,9 @@ impl Session {
     /// A reconnect may reload the same displayed history. Reuse identities for
     /// its unchanged prefix/suffix, without treating text as a globally unique ID.
     pub fn replace_messages(&mut self, mut messages: Vec<Message>) {
-        let same = |a: &Message, b: &Message| a.user == b.user && a.text == b.text;
+        let same = |a: &Message, b: &Message| {
+            a.user == b.user && a.text == b.text && a.image_count == b.image_count
+        };
         let prefix = self
             .messages
             .iter()

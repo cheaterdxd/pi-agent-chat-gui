@@ -64,10 +64,19 @@ input.on('line',line=>{
  case 'prompt':
   if(mode==='reject'){send({id:request.id,type:'response',command:'prompt',success:false,error:'Fixture rejected input'});break;}
   if(mode==='crash'){process.stderr.write('Fixture diagnostic tail\n');process.exit(7);break;}
+  const userContent=[{type:'text',text:request.message},...(Array.isArray(request.images)?request.images:[])];
   streaming=true;send({type:'agent_start'});
-  send({type:'message_start',message:{role:'user',content:[{type:'text',text:request.message}]}});
-  send({type:'message_end',message:{role:'user',content:[{type:'text',text:request.message}]}});
+  send({type:'message_start',message:{role:'user',content:userContent}});
+  send({type:'message_end',message:{role:'user',content:userContent}});
   if(mode==='hold'){respond({disposition:'started'});break;}
+  if(mode==='images') {
+   const first=Array.isArray(request.images)?request.images[0]:undefined;
+   const text=`Fixture received ${Array.isArray(request.images)?request.images.length:0} image(s); mime=${first?.mimeType??'none'}; data=${first?.data??'none'}`;
+   send({type:'message_start',message:{role:'assistant',content:[]}});
+   send({type:'message_end',message:{role:'assistant',content:[{type:'text',text}]}});
+   send({type:'agent_end'});streaming=false;send({type:'agent_settled',aborted:false});
+   respond({disposition:'started'});break;
+  }
   if(mode==='tools') {
    const prefix=`live-${++toolRounds}`;
    const calls=[

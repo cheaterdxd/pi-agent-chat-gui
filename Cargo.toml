@@ -9,13 +9,15 @@ readme = "README.md"
 description = "Windows-first native control surface for the PI agent JSONL RPC"
 
 [dependencies]
+arboard = { version = "=3.7.0", default-features = false, features = ["image-data"] }
 eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+image = { version = "=0.25.10", default-features = false, features = ["png"] }
 serde_json = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "=0.6.2"
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_System_DataExchange", "Win32_System_Ole", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 opt-level = "s"

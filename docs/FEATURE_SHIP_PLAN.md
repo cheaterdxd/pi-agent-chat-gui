@@ -8,6 +8,8 @@ Người dùng tiếp tục yêu cầu build quản lý project/session đầy �
 
 **Lát cắt bổ sung — composer autocomplete (sẵn sàng review, chưa nghiệm thu):** `/` dùng PI `get_commands`; `@file` tìm theo session cwd và chỉ đọc nội dung khi bấm Send. 191 test/1 ignored, strict checks, locked release và native fixture review đã qua. Probe riêng installed PI 1.7.0 chạy offline/không session với agent-dir tạm và synthetic extension; `get_commands` metadata đúng, không prompt/model. End-to-end GUI với PI/resources của user và native IME/accessibility/DPI còn mở. Final hash/giới hạn ở [COMPOSER_AUTOCOMPLETE.md](COMPOSER_AUTOCOMPLETE.md) và receipt local.
 
+**Lát cắt bổ sung — dán ảnh vào composer (sẵn sàng review, chưa nghiệm thu):** Ctrl+V/nút ảnh chuẩn bị PNG ở worker, thumbnail/remove, gửi actual `prompt.images` cho idle New task, hỗ trợ chỉ ảnh và giữ ảnh chưa được chấp nhận khi rejection/crash để retry thủ công. Ảnh draft chỉ ở RAM; schema vẫn 3. 207 test/1 ignored, fmt/strict Clippy/locked release/font check qua. Native launch/close qua nhưng LockApp chặn trước input/clipboard/capture; native clipboard và real-provider image acceptance còn mở. Xem [COMPOSER_IMAGES.md](COMPOSER_IMAGES.md) để biết giới hạn và final artifact.
+
 ## Cách bàn giao
 
 - Mỗi chức năng có phạm vi, tiêu chí nghiệm thu, kiểm thử và checkpoint riêng. Trạng thái phân biệt: **chờ**, **đang làm**, **sẵn sàng review** và **đã nghiệm thu**.

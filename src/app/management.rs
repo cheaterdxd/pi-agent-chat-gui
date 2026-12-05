@@ -196,6 +196,8 @@ impl HarnessApp {
         self.projects[current_project].last_session = self.active;
         self.transcripts
             .retain(|id, _| self.sessions.iter().any(|session| &session.id == id));
+        self.composer_images
+            .retain(|id, _| self.sessions.iter().any(|session| &session.id == id));
         self.transcript_layout = transcript::LayoutCache::default();
         self.palette.retain_sessions(&self.sessions);
         self.queue_recovery = None;
@@ -373,7 +375,12 @@ impl HarnessApp {
             .filter(|session| !session.draft.is_empty())
             .count();
         let recovered: usize = sessions.iter().map(|session| session.recovered.len()).sum();
-        ui.label(format!("Removes {} GUI session(s), including {drafts} draft(s) and {recovered} recovered input item(s). Copy any text you want to keep before continuing.", sessions.len()));
+        let images: usize = sessions
+            .iter()
+            .filter_map(|session| self.composer_images.get(&session.id))
+            .map(Vec::len)
+            .sum();
+        ui.label(format!("Removes {} GUI session(s), including {drafts} draft(s), {images} unsent image(s) and {recovered} recovered input item(s). Copy anything you want to keep before continuing.", sessions.len()));
         ui.label("PI conversation files and working folders stay on disk. Copies may remain in GUI backups.");
         let can_delete = !project || self.projects.len() > 1;
         if !can_delete {

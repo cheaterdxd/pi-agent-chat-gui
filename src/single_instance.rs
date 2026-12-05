@@ -42,3 +42,12 @@ impl Instance {
         Ok(WindowRegistration)
     }
 }
+
+#[cfg(not(windows))]
+impl WindowRegistration {
+    pub fn set_composer_focused(&self, _focused: bool) {}
+
+    pub fn take_image_paste_requests(&self) -> usize {
+        0
+    }
+}

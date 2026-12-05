@@ -173,7 +173,8 @@ fn secondary_finds_the_registered_window_and_skips_app_startup() {
     assert!(mutex.try_claim().unwrap());
     let _unrelated = HiddenWindow::new();
     let target = HiddenWindow::new();
-    let registration = WindowRegistration::new(target.0, property(&name)).unwrap();
+    let registration =
+        WindowRegistration::new(target.0, property(&name), egui::Context::default()).unwrap();
     assert_eq!(find_window(&property(&name)).unwrap(), Some(target.0));
     child(&name, "forward");
     drop(registration);
@@ -219,11 +220,40 @@ fn user_scope_is_stable_and_fits_windows_object_names() {
 }
 
 #[test]
+fn clipboard_shortcut_focus_is_invalidated_before_egui_renders_new_focus() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+    let window = HiddenWindow::new();
+    let registration =
+        WindowRegistration::new(window.0, property(&test_name()), egui::Context::default())
+            .unwrap();
+    for (message, key) in [
+        (WM_LBUTTONDOWN, 0),
+        (WM_KILLFOCUS, 0),
+        (WM_KEYDOWN, VK_TAB as usize),
+        (WM_KEYDOWN, VK_ESCAPE as usize),
+    ] {
+        registration.set_composer_focused(true);
+        unsafe { SendMessageW(window.0, message, key, 0) };
+        assert!(!registration.composer_focused.load(Ordering::Relaxed));
+    }
+    // Even a missing/corrupt ownership marker must not leave a callback pointing
+    // at the freed Box after registration teardown.
+    let id = (&**registration.image_paste_hook.as_ref().unwrap() as *const ImagePasteHook) as usize;
+    unsafe { RemovePropW(window.0, registration.property.as_ptr()) };
+    drop(registration);
+    assert_eq!(
+        unsafe { RemoveWindowSubclass(window.0, Some(image_paste_subclass), id) },
+        0
+    );
+}
+
+#[test]
 fn window_marker_must_match_its_owner_pid() {
     let name = test_name();
     let key = property(&name);
     let window = HiddenWindow::new();
-    let registration = WindowRegistration::new(window.0, key.clone()).unwrap();
+    let registration =
+        WindowRegistration::new(window.0, key.clone(), egui::Context::default()).unwrap();
     assert_eq!(find_window(&key).unwrap(), Some(window.0));
     // Deliberately corrupt this test-owned marker: a title match or arbitrary
     // property value must never select a different/unregistered window.

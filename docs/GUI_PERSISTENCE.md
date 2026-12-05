@@ -10,6 +10,8 @@ Checkpoint **2/12/2026**, live RPC alpha **0.3.0**: **sẵn sàng review**, chư
 
 ## Dữ liệu và ownership
 
+**Bổ sung clipboard ảnh:** [ảnh trong composer](COMPOSER_IMAGES.md) chỉ được giữ ở RAM theo session, không thêm trường vào schema 3. PNG/base64, thumbnails và trạng thái chuẩn bị clipboard không vào `workspace.json`, backup hoặc recovered text; đóng/crash phải paste lại ảnh. Text draft vẫn được lưu theo cơ chế bên dưới. Sau prompt acceptance, PI sở hữu ảnh trong transcript. Automated snapshot serialization/restore kiểm tra ranh giới này; visible native image/restart review còn mở vì Windows LockApp chặn trước input/clipboard/capture.
+
 Live mode lưu dữ liệu GUI mặc định tại `%LOCALAPPDATA%\PI-GUI\gui\workspace.json`. **App settings > Local data** hiển thị đường dẫn thực tế, trạng thái và lỗi lưu. Có thể chọn thư mục riêng:
 
 ```powershell
@@ -24,7 +26,7 @@ Schema JSON UTF-8 version **1 tại checkpoint F03** lưu các trường nền d
 - Sessions: ID ổn định, project ID, title, folder riêng, tên example profile, PI file reference, draft và recovered input.
 - Active session ID; appearance, trạng thái sidebar, PI executable selector và hai connection choices read-only/skip-project.
 
-Không lưu transcript/messages/tools, queue, usage/cost, model catalog, credentials, provider configuration hoặc runtime state. Tên example profile chỉ là metadata; template GUI không được áp dụng cho live PI. Nếu example profile đã lưu không còn tồn tại, app dùng Development và báo notice.
+Không lưu transcript/messages/tools, draft image payloads/thumbnails, queue, usage/cost, model catalog, credentials, provider configuration hoặc runtime state. Tên example profile chỉ là metadata; template GUI không được áp dụng cho live PI. Nếu example profile đã lưu không còn tồn tại, app dùng Development và báo notice.
 
 **Draft và recovered input là plain text, không mã hóa.** `workspace.json.bak` và file quarantine cũng có thể chứa draft. Trước khi chia sẻ dữ liệu/debug backup, kiểm tra nội dung. Không có retention/secure deletion hoặc cơ chế mã hóa trong F03.
 

@@ -5,6 +5,7 @@ use std::{
 
 mod command_palette;
 mod composer_autocomplete;
+mod composer_images;
 mod context_meter;
 mod live;
 mod management;
@@ -31,6 +32,11 @@ pub struct HarnessApp {
     persistence: Option<persistence::Persistence>,
     live: live::Live,
     autocomplete: composer_autocomplete::ComposerAutocomplete,
+    image_paste: Option<crate::image_paste::ImagePaste>,
+    image_paste_pending: Option<String>,
+    composer_input: Option<(String, egui::Id)>,
+    composer_images: std::collections::HashMap<String, Vec<ComposerImage>>,
+    next_image_id: u64,
     attachment_send: Option<PendingAttachmentSend>,
     sessions: Vec<Session>,
     projects: Vec<Project>,
@@ -69,6 +75,16 @@ pub struct HarnessApp {
     notice_details: bool,
 }
 
+#[derive(Clone)]
+struct ComposerImage {
+    id: u64,
+    width: usize,
+    height: usize,
+    png: std::sync::Arc<[u8]>,
+    base64: std::sync::Arc<str>,
+    texture: egui::TextureHandle,
+}
+
 struct PendingAttachmentSend {
     session_id: String,
     folder: std::path::PathBuf,
@@ -95,6 +111,11 @@ impl HarnessApp {
             persistence: None,
             live: live::Live::default(),
             autocomplete: composer_autocomplete::ComposerAutocomplete::default(),
+            image_paste: None,
+            image_paste_pending: None,
+            composer_input: None,
+            composer_images: std::collections::HashMap::new(),
+            next_image_id: 1,
             attachment_send: None,
             sessions,
             projects,
@@ -513,6 +534,7 @@ impl HarnessApp {
         }
 
         let mut send = false;
+        let mut paste_image = false;
         let mut input_rect = egui::Rect::NOTHING;
         let mut cursor_char = None;
         let focused_before = ui.memory(|memory| memory.has_focus(input_id));
@@ -555,6 +577,8 @@ impl HarnessApp {
                     .frame(false);
                 let output = edit.show(ui);
                 let response = output.response.labelled_by(label.id);
+                self.composer_input = (completion_enabled && !ime_owns_keys)
+                    .then(|| (self.sessions[self.active].id.clone(), input_id));
                 input_rect = response.rect;
                 cursor_char = output
                     .cursor_range
@@ -572,6 +596,7 @@ impl HarnessApp {
                 {
                     send = true;
                 }
+                self.composer_image_tray(ui);
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     egui::ComboBox::from_id_salt("send-mode")
@@ -584,6 +609,30 @@ impl HarnessApp {
                         })
                         .response
                         .on_hover_text(self.mode.purpose());
+                    if !self.preview {
+                        let paste = ui.add_enabled_ui(
+                            completion_enabled
+                                && self.image_paste_pending.is_none()
+                                && self.attachment_send.is_none(),
+                            |ui| {
+                                theme::icon_button(
+                                    ui,
+                                    "paste-image",
+                                    theme::Icon::Image,
+                                    "Paste image from clipboard",
+                                    false,
+                                )
+                            },
+                        );
+                        if paste.inner.clicked() {
+                            paste_image = true;
+                        }
+                        paste.response.on_hover_text(if self.image_paste_pending.is_some() {
+                            "Reading an image from the clipboard…"
+                        } else {
+                            "Paste image from clipboard (Ctrl+V while this composer is focused)."
+                        });
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if self.running.is_some()
                             && ui
@@ -602,11 +651,14 @@ impl HarnessApp {
                                 self.stop_live();
                             }
                         }
-                        let send_enabled = self.attachment_send.is_none();
+                        let preparing_image = self.active_image_paste_pending();
+                        let send_enabled = self.attachment_send.is_none() && !preparing_image;
                         if ui
                             .add_enabled(
                                 send_enabled,
-                                theme::primary(if self.attachment_send.is_some() {
+                                theme::primary(if preparing_image {
+                                    "Preparing image…"
+                                } else if self.attachment_send.is_some() {
                                     "Preparing files…"
                                 } else if self.mode == SendMode::FollowUp {
                                     "Add to queue"
@@ -660,6 +712,9 @@ impl HarnessApp {
                 }
             });
 
+        if paste_image {
+            self.request_image_paste(&ctx);
+        }
         if completion_enabled && !ime_owns_keys {
             let keep_open = self.autocomplete.popup_rect().is_some_and(|rect| {
                 ctx.input(|input| {
@@ -982,11 +1037,22 @@ impl eframe::App for HarnessApp {
         if self.workspace_allow_close() {
             return;
         }
+        let paste_requested = self
+            .window_registration
+            .as_ref()
+            .is_some_and(|registration| registration.take_image_paste_requests() > 0);
+        if paste_requested && self.composer_image_shortcut_enabled(ctx) {
+            self.request_image_paste(ctx);
+        }
+        self.poll_image_paste(ctx);
         self.poll_workspace(ctx);
         if ctx.input(|i| i.viewport().close_requested()) {
             self.begin_workspace_close(ctx);
         }
         if self.workspace_loading() && !self.workspace_closing() {
+            if let Some(registration) = &self.window_registration {
+                registration.set_composer_focused(false);
+            }
             self.workspace_loading_screen(ctx);
             return;
         }
@@ -1011,6 +1077,9 @@ impl eframe::App for HarnessApp {
         if self.workspace_closing() {
             self.cancel_attachment_send();
             self.autocomplete.close();
+            if let Some(registration) = &self.window_registration {
+                registration.set_composer_focused(false);
+            }
             self.workspace_close_screen(ctx);
             return;
         }
@@ -1102,5 +1171,8 @@ impl HarnessApp {
             self.run_palette_action(action);
         }
         self.finish_palette(ctx);
+        if let Some(registration) = &self.window_registration {
+            registration.set_composer_focused(self.composer_image_shortcut_enabled(ctx));
+        }
     }
 }

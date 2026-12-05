@@ -75,6 +75,7 @@ impl LayoutCache {
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         message.user.hash(&mut hash);
         message.text.hash(&mut hash);
+        message.image_count.hash(&mut hash);
         hash.finish()
     }
 

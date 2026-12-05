@@ -3,6 +3,7 @@
 mod app;
 mod demo;
 mod file_search;
+mod image_paste;
 mod pi;
 mod session_discovery;
 mod single_instance;

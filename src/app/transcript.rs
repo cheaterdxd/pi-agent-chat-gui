@@ -349,6 +349,17 @@ impl HarnessApp {
                                     .color(theme::muted(self.dark)),
                             );
                             ui.add(egui::Label::new(&message.text).selectable(true).wrap());
+                            if message.image_count > 0 {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} image{} sent to PI",
+                                        message.image_count,
+                                        if message.image_count == 1 { "" } else { "s" }
+                                    ))
+                                    .small()
+                                    .color(theme::muted(self.dark)),
+                                );
+                            }
                         });
                 } else {
                     ui.horizontal(|ui| {

@@ -5,6 +5,18 @@ pub use transport::{Bridge, Event};
 
 use serde_json::Value;
 
+pub fn content_image_count(value: &Value) -> usize {
+    value
+        .as_array()
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter(|block| block["type"] == "image")
+                .count()
+        })
+        .unwrap_or_default()
+}
+
 pub fn content_text(value: &Value) -> String {
     if let Some(text) = value.as_str() {
         return text.to_owned();
