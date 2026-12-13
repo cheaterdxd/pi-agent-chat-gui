@@ -114,7 +114,7 @@ fn pages_separate_runtime_display_storage_and_license_in_both_modes_and_themes()
                             (SettingsTab::Appearance, "Dark appearance"),
                             (SettingsTab::Appearance, "Show Run & queue"),
                             (SettingsTab::Data, "Save status"),
-                            (SettingsTab::About, "Be Vietnam Pro · font license"),
+                            (SettingsTab::About, "Source Sans 3 · font license"),
                         ] {
                             assert_eq!(
                                 contains(label),
@@ -134,7 +134,7 @@ fn pages_separate_runtime_display_storage_and_license_in_both_modes_and_themes()
                             .1;
                         assert!(
                             Rect::from_min_size(Pos2::ZERO, size).contains_rect(heading_rect),
-                            "Page heading is outside the window: {tab:?}"
+                            "Page heading is outside the window: {tab:?}, size={size:?}, preview={preview}, dark={dark}, rect={heading_rect:?}"
                         );
                         assert_eq!(
                             contains("Profile name"),

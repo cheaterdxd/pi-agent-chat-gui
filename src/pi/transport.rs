@@ -1,5 +1,6 @@
 use super::{
-    MAX_JSONL_RECORD_BYTES,
+    MAX_JSONL_RECORD_BYTES, TransportBudget,
+    budget::{Charged, ConnectionBudget},
     launcher::{self, Launch},
 };
 use serde_json::{Value, json};
@@ -16,37 +17,50 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAILBOX_BYTES: usize = 16 * 1024 * 1024;
-const MAILBOX_RECORDS: usize = 2048;
+#[cfg(test)]
+#[path = "transport_budget_tests.rs"]
+mod budget_tests;
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
 
 type Queue = Arc<Mutex<Mailbox>>;
-#[derive(Default)]
 struct Mailbox {
-    items: VecDeque<(Event, usize)>,
-    bytes: usize,
+    items: VecDeque<Charged<Event>>,
     fault: Option<String>,
+    budget: ConnectionBudget,
 }
 impl Mailbox {
+    fn new(budget: ConnectionBudget) -> Queue {
+        Arc::new(Mutex::new(Self {
+            items: VecDeque::new(),
+            fault: None,
+            budget,
+        }))
+    }
     fn push(&mut self, event: Event, size: usize) {
         if self.fault.is_some() {
             return;
         }
-        if self.items.len() >= MAILBOX_RECORDS || self.bytes.saturating_add(size) > MAILBOX_BYTES {
-            self.fault = Some("RPC output exceeded the 16 MiB / 2048-record mailbox limit. Connection stopped; the UI will not claim a completed run. Reopen the PI session to recover its authoritative history.".into());
-            return;
+        match self.budget.inbound(event, size) {
+            Ok(event) => self.items.push_back(event),
+            Err(error) => self.fault = Some(error),
         }
-        self.bytes += size;
-        self.items.push_back((event, size));
     }
-    fn take(&mut self) -> Option<Event> {
-        if let Some((event, size)) = self.items.pop_front() {
-            self.bytes -= size;
-            return Some(event);
+    fn forward(&mut self, event: Charged<Event>) {
+        if self.fault.is_none() {
+            self.items.push_back(event);
         }
-        self.fault.take().map(Event::Fault)
+    }
+    fn take(&mut self) -> Option<Charged<Event>> {
+        self.items.pop_front().or_else(|| {
+            self.fault.take().map(|error| Charged {
+                value: Event::Fault(error),
+                charge: None,
+                received_at: Instant::now(),
+            })
+        })
     }
 }
 
@@ -62,42 +76,99 @@ pub enum Event {
 pub struct Envelope {
     pub generation: u64,
     pub event: Event,
+    pub received_at: Instant,
+    _charge: Option<super::budget::Charge>,
 }
 
 /// Each instance owns exactly one process generation. A closed bridge never replays requests.
 pub struct Bridge {
     pub generation: u64,
     // Only request/reply enqueue commands; both validate the complete JSONL record first.
-    commands: SyncSender<Value>,
+    commands: SyncSender<Charged<Value>>,
+    budget: ConnectionBudget,
     events: Queue,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     serial: u64,
 }
 impl Bridge {
+    #[cfg(test)]
+    pub(crate) fn synthetic_events(
+        generation: u64,
+        records: Vec<Event>,
+        global: TransportBudget,
+    ) -> Self {
+        let budget = global.connection();
+        let events = Mailbox::new(budget.clone());
+        for event in records {
+            events.lock().unwrap().push(event, 128);
+        }
+        let (commands, _receiver) = mpsc::sync_channel(32);
+        Self {
+            generation,
+            commands,
+            budget,
+            events,
+            stop: Arc::new(AtomicBool::new(false)),
+            worker: None,
+            serial: 0,
+        }
+    }
+    #[cfg(test)]
     pub fn start(
         generation: u64,
         launch: impl FnOnce() -> Result<Launch, String> + Send + 'static,
         repaint: eframe::egui::Context,
     ) -> Self {
+        Self::start_with_budget(generation, launch, repaint, TransportBudget::default())
+    }
+    pub fn start_with_budget(
+        generation: u64,
+        launch: impl FnOnce() -> Result<Launch, String> + Send + 'static,
+        repaint: eframe::egui::Context,
+        budget: TransportBudget,
+    ) -> Self {
+        let budget = budget.connection();
         let (commands, receiver) = mpsc::sync_channel(32);
-        let events = Queue::default();
+        let events = Mailbox::new(budget.clone());
         let stop = Arc::new(AtomicBool::new(false));
         let (output, shutdown) = (events.clone(), stop.clone());
-        let worker = thread::spawn(move || {
-            let result = launch()
-                .and_then(|launch| supervise(launch, receiver, &output, &shutdown, &repaint));
-            if let Err(error) = result {
-                output.lock().unwrap().push(Event::Fault(error), 1024);
+        let worker_budget = budget.clone();
+        let worker = thread::Builder::new()
+            .name("pi-gui-bridge".into())
+            .spawn(move || {
+                let result = launch().and_then(|launch| {
+                    supervise(
+                        launch,
+                        receiver,
+                        &output,
+                        &shutdown,
+                        &repaint,
+                        worker_budget,
+                    )
+                });
+                if let Err(error) = result {
+                    output.lock().unwrap().push(Event::Fault(error), 1024);
+                }
+                repaint.request_repaint();
+            });
+        let worker = match worker {
+            Ok(worker) => Some(worker),
+            Err(error) => {
+                events.lock().unwrap().push(
+                    Event::Fault(format!("Could not start PI worker: {error}")),
+                    1024,
+                );
+                None
             }
-            repaint.request_repaint();
-        });
+        };
         Self {
             generation,
             commands,
+            budget,
             events,
             stop,
-            worker: Some(worker),
+            worker,
             serial: 0,
         }
     }
@@ -108,25 +179,40 @@ impl Bridge {
         self.serial += 1;
         let id = format!("g{}-{}", self.generation, self.serial);
         value["id"] = json!(id);
-        validate_outgoing_record(&value)?;
+        let bytes = validate_outgoing_record(&value)?;
+        let value = self.budget.outbound(value, bytes)?;
         self.commands.try_send(value).map_err(|_| {
             "PI command queue is full or disconnected; input was not sent.".to_string()
         })?;
         Ok(id)
     }
     pub fn reply(&self, value: Value) -> Result<(), String> {
-        validate_outgoing_record(&value)?;
+        if self.stop.load(Ordering::Acquire) {
+            return Err("PI is disconnecting.".into());
+        }
+        let bytes = validate_outgoing_record(&value)?;
+        let value = self.budget.outbound(value, bytes)?;
         self.commands
             .try_send(value)
             .map_err(|_| "PI cannot accept the extension response.".to_owned())
     }
+    #[cfg(test)]
     pub fn poll(&mut self) -> Vec<Envelope> {
+        self.poll_limit(256)
+    }
+    pub fn has_events(&self) -> bool {
+        let mailbox = self.events.lock().unwrap();
+        !mailbox.items.is_empty() || mailbox.fault.is_some()
+    }
+    pub fn poll_limit(&mut self, limit: usize) -> Vec<Envelope> {
         let mut mailbox = self.events.lock().unwrap();
-        (0..256)
+        (0..limit)
             .map_while(|_| mailbox.take())
             .map(|event| Envelope {
                 generation: self.generation,
-                event,
+                event: event.value,
+                received_at: event.received_at,
+                _charge: event.charge,
             })
             .collect()
     }
@@ -143,12 +229,22 @@ impl Drop for Bridge {
     fn drop(&mut self) {
         self.disconnect();
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            if worker.is_finished() {
+                let _ = worker.join();
+            } else {
+                // Exceptional teardown must not join pipe/process IO on the UI thread.
+                // The worker still owns shutdown and its unique process-tree job.
+                let _ = thread::Builder::new()
+                    .name("pi-gui-reaper".into())
+                    .spawn(move || {
+                        let _ = worker.join();
+                    });
+            }
         }
     }
 }
 
-fn validate_outgoing_record(value: &Value) -> Result<(), String> {
+fn validate_outgoing_record(value: &Value) -> Result<usize, String> {
     let bytes = serde_json::to_vec(value)
         .map_err(|error| error.to_string())?
         .len()
@@ -159,7 +255,7 @@ fn validate_outgoing_record(value: &Value) -> Result<(), String> {
             MAX_JSONL_RECORD_BYTES / (1024 * 1024)
         ));
     }
-    Ok(())
+    Ok(bytes)
 }
 
 /// Split only on LF; UTF-8 and U+2028/U+2029 can straddle arbitrary reads.
@@ -208,10 +304,11 @@ pub(super) fn read_records(
 
 fn supervise(
     launch: Launch,
-    commands: Receiver<Value>,
+    commands: Receiver<Charged<Value>>,
     output: &Queue,
     stop: &Arc<AtomicBool>,
     ctx: &eframe::egui::Context,
+    budget: ConnectionBudget,
 ) -> Result<(), String> {
     let mut command = launch.command()?;
     command
@@ -222,13 +319,13 @@ fn supervise(
     let stdin = child.stdin.take().ok_or("PI stdin unavailable")?;
     let stdout = child.stdout.take().ok_or("PI stdout unavailable")?;
     let stderr = child.stderr.take().ok_or("PI stderr unavailable")?;
-    let input = Queue::default();
+    let input = Mailbox::new(budget);
     let reader_queue = input.clone();
     let read_ctx = ctx.clone();
     let reader_stop = stop.clone();
     let reader = thread::spawn(move || {
         let result = read_records(stdout, |record| {
-            let size = record.to_string().len();
+            let size = record.to_string().len().saturating_add(1);
             let mut mailbox = reader_queue.lock().unwrap();
             mailbox.push(Event::Record(record), size);
             let healthy = mailbox.fault.is_none();
@@ -264,12 +361,12 @@ fn supervise(
             }
         }
     });
-    let (writer_tx, writer_rx) = mpsc::sync_channel::<Value>(32);
+    let (writer_tx, writer_rx) = mpsc::sync_channel::<Charged<Value>>(32);
     let writer_queue = input.clone();
     let writer = thread::spawn(move || {
         let mut stdin = stdin;
         for value in writer_rx {
-            let result = serde_json::to_writer(&mut stdin, &value)
+            let result = serde_json::to_writer(&mut stdin, &value.value)
                 .map_err(std::io::Error::other)
                 .and_then(|_| stdin.write_all(b"\n"))
                 .and_then(|_| stdin.flush());
@@ -305,21 +402,16 @@ fn supervise(
             }
         }
         for event in events {
-            if let Event::Record(value) = &event
+            if let Event::Record(value) = &event.value
                 && value["type"] == "response"
                 && let Some(id) = value["id"].as_str()
             {
                 pending.remove(id);
             }
-            if matches!(event, Event::Fault(_)) {
+            if matches!(event.value, Event::Fault(_)) {
                 faulted = true;
             }
-            let size = if let Event::Record(value) = &event {
-                value.to_string().len()
-            } else {
-                1024
-            };
-            output.lock().unwrap().push(event, size);
+            output.lock().unwrap().forward(event);
             ctx.request_repaint();
         }
         if output.lock().unwrap().fault.is_some() {
@@ -329,8 +421,8 @@ fn supervise(
             loop {
                 match commands.try_recv() {
                     Ok(value) => {
-                        let id = value["id"].as_str().unwrap_or_default().to_string();
-                        let name = value["type"].as_str().unwrap_or_default().to_string();
+                        let id = value.value["id"].as_str().unwrap_or_default().to_string();
+                        let name = value.value["type"].as_str().unwrap_or_default().to_string();
                         if writer_tx.as_ref().unwrap().try_send(value).is_err() {
                             output.lock().unwrap().push(
                                 Event::Fault("PI stdin stopped accepting commands.".into()),
@@ -412,12 +504,7 @@ fn supervise(
         let mut input = input.lock().unwrap();
         let mut output = output.lock().unwrap();
         while let Some(event) = input.take() {
-            let size = if let Event::Record(value) = &event {
-                value.to_string().len()
-            } else {
-                1024
-            };
-            output.push(event, size);
+            output.forward(event);
         }
         let bytes = diagnostic_tail
             .lock()

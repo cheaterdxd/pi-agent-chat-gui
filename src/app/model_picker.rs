@@ -146,7 +146,7 @@ impl HarnessApp {
             levels: &levels,
             thinking: &thinking,
             enabled: if self.preview {
-                self.running.is_none()
+                !self.viewed_running()
             } else {
                 self.live.ready()
             },
@@ -154,7 +154,7 @@ impl HarnessApp {
             preview: self.preview,
             status: if self.preview {
                 "Stop the demo to change model or thinking."
-            } else if self.running.is_some() {
+            } else if self.viewed_running() {
                 "Stop the task to change model or thinking."
             } else {
                 "Wait for PI to finish updating."
@@ -162,7 +162,7 @@ impl HarnessApp {
         };
         match picker(ui, &mut self.model_picker, &view, self.active) {
             Some(Action::Model(choice)) => {
-                if self.preview && self.running.is_none() {
+                if self.preview && !self.viewed_running() {
                     if let Some(engine) = choice.demo_engine {
                         self.sessions[self.active].engine =
                             demo::normalize_engine(engine, &self.providers);
@@ -174,7 +174,7 @@ impl HarnessApp {
                 }
             }
             Some(Action::Thinking(level)) => {
-                if self.preview && self.running.is_none() {
+                if self.preview && !self.viewed_running() {
                     if let Some(value) = self.providers[engine.provider].models[engine.model]
                         .thinking
                         .iter()

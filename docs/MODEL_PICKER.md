@@ -4,12 +4,12 @@
 
 The user requested a model-selection design informed by Claude. Read the official Claude Help Center article **Change the model, effort, and thinking settings** at https://support.claude.com/en/articles/8664678-change-the-model-effort-and-thinking-settings on December 2, 2026. It places the model name beside Send and exposes model and reasoning controls through that menu. The authenticated Claude composer was unavailable; the reference is its documented interaction, not a verified pixel-for-pixel recreation.
 
-Use PI's catalog and supported thinking levels. Do not copy Claude's model lineup, recommendations, performance claims or thinking/effort semantics. Keep the existing native egui stack, Be Vietnam Pro and the rest of the app's visual design.
+Use PI's catalog and supported thinking levels. Do not copy Claude's model lineup, recommendations, performance claims or thinking/effort semantics. Keep the existing native egui stack and the rest of the app's visual design. Current typography uses [Source Sans 3](TYPOGRAPHY.md).
 
 ## Design before implementation
 
 - Palette: existing paper `#FFFFFF`, canvas `#F6F8FB`, ink `#202B3D`, muted `#56647A`, accent `#435BC0`, control border `#7A889F`, with existing dark equivalents.
-- Type: Be Vietnam Pro Medium 13 pt for the trigger, 14 pt model names, Regular 12 pt provider metadata. Keep full provider/model IDs in hover text/details, and use actual catalog display names in the visible control.
+- Type: Source Sans 3 Medium 13 pt for the trigger, Semibold 14 pt model names, Regular 12 pt provider metadata. Keep full provider/model IDs in hover text/details, and use actual catalog display names in the visible control.
 - Trigger: a compact rounded button with a drawn chevron, directly left of Send. It shares the **8 pt** control radius and **32 pt** height of Send; Thinking buttons and custom row/focus painting use the same radius token. Bound long names and retain a visible control boundary and focus indicator. Keep delivery mode at the left.
 - Popup: open upward from the composer. One surface with search, model rows, current-selection checkmark and supported Thinking choices. Each row has a readable name, quieter provider metadata, a generous click target and hover/focus feedback. Bound the menu to the viewport; virtualize the scrollable rows.
 - Interaction: click outside or Escape dismisses. Search filters model names, IDs and providers. Search supports Up/Down/Enter; native controls retain Tab/Enter interaction. Session can link to the same picker instead of duplicating three dropdowns.

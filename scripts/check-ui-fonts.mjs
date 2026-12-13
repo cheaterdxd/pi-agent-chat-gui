@@ -9,8 +9,8 @@ const vietnamese = [...bases].flatMap(base => tones.map(tone => (base + tone).no
 const sample = 'Tiếng Việt: Kết nối, hội thoại, cấu hình, Nguyễn, Trường, quyền riêng tư. Ắ Ằ Ẳ Ẵ Ặ Ấ Ầ Ẩ Ẫ Ậ Ế Ề Ể Ễ Ệ Ố Ồ Ổ Ỗ Ộ Ớ Ờ Ở Ỡ Ợ Ứ Ừ Ử Ữ Ự Ỳ Ỷ Ỹ Ỵ';
 const required = new Set([...vietnamese, ...vietnamese.normalize('NFD'), ...sample, ...'0123456789', '·', '…']);
 
-for (const [weightName, weight] of [['Regular', 400], ['Medium', 500], ['SemiBold', 600]]) {
-  const filename = `BeVietnamPro-${weightName}.ttf`;
+for (const [weightName, weight] of [['Regular', 400], ['Medium', 500], ['Semibold', 600]]) {
+  const filename = `SourceSans3-${weightName}.ttf`;
   const data = readFileSync(new URL(`../assets/fonts/${filename}`, import.meta.url));
   assert.equal(data.readUInt32BE(0), 0x00010000, `${filename}: TrueType signature`);
   const tables = new Map();
@@ -30,7 +30,7 @@ for (const [weightName, weight] of [['Regular', 400], ['Medium', 500], ['SemiBol
     for (let offset = start; offset < end; offset += 2) value += String.fromCharCode(data.readUInt16BE(offset));
     names.push(value);
   }
-  assert.ok(names.includes(`BeVietnamPro-${weightName}`), `${filename}: PostScript font identity`);
+  assert.ok(names.includes(`SourceSans3-${weightName}`), `${filename}: PostScript font identity`);
   const cmap = tables.get('cmap');
   let subtable;
   for (let i = 0; i < data.readUInt16BE(cmap + 2); i++) {

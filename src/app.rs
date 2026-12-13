@@ -11,7 +11,10 @@ mod live;
 mod management;
 mod model_picker;
 mod navigation;
+mod package_settings;
 mod persistence;
+mod resource_center;
+mod runtime;
 mod session_list;
 mod settings;
 #[cfg(test)]
@@ -31,10 +34,14 @@ pub struct HarnessApp {
     preview: bool,
     persistence: Option<persistence::Persistence>,
     live: live::Live,
+    runtimes: runtime::RuntimeManager,
+    launch_read_only: bool,
+    launch_skip_project: bool,
     autocomplete: composer_autocomplete::ComposerAutocomplete,
     image_paste: Option<crate::image_paste::ImagePaste>,
     image_paste_pending: Option<String>,
     composer_input: Option<(String, egui::Id)>,
+    focus_composer: bool,
     composer_images: std::collections::HashMap<String, Vec<ComposerImage>>,
     next_image_id: u64,
     attachment_send: Option<PendingAttachmentSend>,
@@ -70,6 +77,7 @@ pub struct HarnessApp {
     transcripts: std::collections::HashMap<String, transcript::ViewState>,
     transcript_layout: transcript::LayoutCache,
     running: Option<(usize, Instant)>,
+    packages: package_settings::Panel,
     pi_path: String,
     notice: String,
     notice_details: bool,
@@ -110,10 +118,14 @@ impl HarnessApp {
             preview: true,
             persistence: None,
             live: live::Live::default(),
+            runtimes: runtime::RuntimeManager::default(),
+            launch_read_only: true,
+            launch_skip_project: true,
             autocomplete: composer_autocomplete::ComposerAutocomplete::default(),
             image_paste: None,
             image_paste_pending: None,
             composer_input: None,
+            focus_composer: false,
             composer_images: std::collections::HashMap::new(),
             next_image_id: 1,
             attachment_send: None,
@@ -149,6 +161,7 @@ impl HarnessApp {
             transcripts: std::collections::HashMap::new(),
             transcript_layout: transcript::LayoutCache::default(),
             running: None,
+            packages: Default::default(),
             pi_path: "pi.exe".into(),
             notice: "Preview only. PI is disconnected; projects, settings and messages reset when the app closes.".into(),
             notice_details: false,
@@ -171,17 +184,12 @@ impl HarnessApp {
         if index >= self.sessions.len() {
             return;
         }
-        if self.running.is_some() {
-            self.notice = "Stop the active run before switching sessions or projects.".into();
-        } else if !self.preview && self.live.connected() && index != self.active {
-            if !self.live.ready() {
-                self.notice = "Wait for the PI connection transition to finish.".into();
-                return;
-            }
-            self.flush_workspace(true);
-            self.live.next_session = Some(index);
-            self.disconnect_live();
+        if self.preview && self.viewed_running() {
+            self.notice = "Stop the active preview before switching sessions or projects.".into();
         } else if index < self.sessions.len() {
+            if !self.preview {
+                self.switch_live_view(index);
+            }
             self.active = index;
             self.palette.remember(&self.sessions[index].id);
             self.projects[self.sessions[index].project].last_session = index;
@@ -191,8 +199,7 @@ impl HarnessApp {
     }
 
     fn new_session(&mut self) {
-        if self.running.is_some() || (!self.preview && self.live.connected() && !self.live.ready())
-        {
+        if self.preview && self.viewed_running() {
             self.notice = "Wait until the active run or connection transition finishes before creating a session.".into();
             return;
         }
@@ -221,7 +228,7 @@ impl HarnessApp {
             self.notice = "GUI profile templates are not applied to live PI yet. Use the runtime connection mode and PI configuration.".into();
             return;
         }
-        if self.running.is_some() || profile >= self.profiles.len() {
+        if self.viewed_running() || profile >= self.profiles.len() {
             return;
         }
         let session = &mut self.sessions[self.active];
@@ -243,12 +250,12 @@ impl HarnessApp {
         if self.sessions[self.active].draft.trim().is_empty() {
             return;
         }
-        if self.running.is_some() && self.mode == SendMode::Message {
+        if self.viewed_running() && self.mode == SendMode::Message {
             self.notice =
                 "Choose Steer active run or Queue follow-up while the preview is running.".into();
             return;
         }
-        let already_running = self.running.is_some();
+        let already_running = self.viewed_running();
         if self.sessions[self.active].send(self.mode) && !already_running {
             self.running = Some((self.active, Instant::now()));
             self.notice = "Simulating locally. No model, tool or provider is connected.".into();
@@ -298,15 +305,35 @@ impl HarnessApp {
                     }
                 });
             *engine = demo::normalize_engine(*engine, providers);
-            ui.label(RichText::new("Thinking level").small());
-            egui::ComboBox::from_id_salt("thinking")
-                .width(78.0)
-                .selected_text(engine.thinking.label())
-                .show_ui(ui, |ui| {
-                    for level in &providers[engine.provider].models[engine.model].thinking {
-                        ui.selectable_value(&mut engine.thinking, *level, level.label());
-                    }
-                });
+            let thinking_label_width = ui
+                .painter()
+                .layout_no_wrap(
+                    "Thinking level".into(),
+                    egui::TextStyle::Small.resolve(ui.style()),
+                    ui.visuals().text_color(),
+                )
+                .size()
+                .x;
+            // Reserve the complete group so the wrapped row moves the label
+            // and ComboBox together instead of expanding the settings window.
+            ui.allocate_ui_with_layout(
+                Vec2::new(
+                    thinking_label_width + ui.spacing().item_spacing.x + 78.0,
+                    ui.spacing().interact_size.y,
+                ),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.label(RichText::new("Thinking level").small());
+                    egui::ComboBox::from_id_salt("thinking")
+                        .width(78.0)
+                        .selected_text(engine.thinking.label())
+                        .show_ui(ui, |ui| {
+                            for level in &providers[engine.provider].models[engine.model].thinking {
+                                ui.selectable_value(&mut engine.thinking, *level, level.label());
+                            }
+                        });
+                },
+            );
         });
     }
 
@@ -369,10 +396,20 @@ impl HarnessApp {
                 } else {
                     format!("Run & queue ({count})")
                 };
+                let activity = if self.preview {
+                    0
+                } else {
+                    self.activity_count()
+                };
+                let queue = if activity > 0 {
+                    format!("{queue} · Activity ({activity})")
+                } else {
+                    queue
+                };
                 let queue_button =
                     theme::icon_button(ui, "run-queue", theme::Icon::Queue, &queue, self.inspector);
-                if count > 0 {
-                    theme::icon_badge(ui, &queue_button, count);
+                if count.max(activity) > 0 {
+                    theme::icon_badge(ui, &queue_button, count.max(activity));
                 }
                 if queue_button.clicked() {
                     self.inspector = !self.inspector;
@@ -481,7 +518,7 @@ impl HarnessApp {
                 .small()
                 .color(theme::muted(self.dark)),
         );
-        ui.add_enabled_ui(self.running.is_none(), |ui| {
+        ui.add_enabled_ui(!self.viewed_running(), |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Agent profile");
                 let mut profile = self.sessions[self.active].profile_id;
@@ -505,7 +542,7 @@ impl HarnessApp {
                 self.open_settings(SettingsTab::Providers);
             }
         });
-        if self.running.is_some() {
+        if self.viewed_running() {
             ui.label("Stop the preview run to change setup.");
         }
     }
@@ -513,7 +550,11 @@ impl HarnessApp {
     fn composer(&mut self, ui: &mut egui::Ui) {
         ui.add_space(8.0);
         let ctx = ui.ctx().clone();
-        let input_id = ui.make_persistent_id(("message-draft", self.active));
+        let input_id = ui.make_persistent_id(("message-draft", &self.sessions[self.active].id));
+        let focus_composer = std::mem::take(&mut self.focus_composer);
+        if focus_composer {
+            ctx.memory_mut(|memory| memory.request_focus(input_id));
+        }
         let ime_owns_keys = ctx.input(|input| self.autocomplete.ime_owns_keys(&input.events));
         let completion_enabled = !self.preview
             && !self.settings
@@ -563,6 +604,9 @@ impl HarnessApp {
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 self.context_meter(ui);
+                                let target = &self.sessions[self.active];
+                                ui.add(egui::Label::new(RichText::new(format!("To: {} / {}", self.projects[target.project].name, target.title)).small().color(theme::muted(self.dark))).truncate())
+                                    .on_hover_text(format!("Send, Stop, model and thinking apply to this session.\nWorking folder: {}", target.folder));
                             });
                             label
                         },
@@ -587,6 +631,19 @@ impl HarnessApp {
                         (range.primary.ccursor.index == range.secondary.ccursor.index)
                             .then_some(range.primary.ccursor.index)
                     });
+                if focus_composer {
+                    let end = self.sessions[self.active].draft.chars().count();
+                    cursor_char = Some(end);
+                    if let Some(mut state) = egui::text_edit::TextEditState::load(&ctx, input_id) {
+                        state
+                            .cursor
+                            .set_char_range(Some(egui::text::CCursorRange::one(
+                                egui::text::CCursor::new(end),
+                            )));
+                        state.store(&ctx, input_id);
+                    }
+                    ctx.memory_mut(|memory| memory.request_focus(input_id));
+                }
                 if response.changed() {
                     self.workspace_changed();
                 }
@@ -634,7 +691,7 @@ impl HarnessApp {
                         });
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if self.running.is_some()
+                        if self.viewed_running()
                             && ui
                                 .button(if self.preview {
                                     "Stop demo"
@@ -1046,8 +1103,14 @@ impl eframe::App for HarnessApp {
         }
         self.poll_image_paste(ctx);
         self.poll_workspace(ctx);
+        self.poll_packages(ctx);
         if ctx.input(|i| i.viewport().close_requested()) {
-            self.begin_workspace_close(ctx);
+            if self.packages.busy() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.notice = "Wait for package settings to finish, then close again.".into();
+            } else {
+                self.begin_workspace_close(ctx);
+            }
         }
         if self.workspace_loading() && !self.workspace_closing() {
             if let Some(registration) = &self.window_registration {
@@ -1140,6 +1203,7 @@ impl HarnessApp {
                     .inner_margin(Margin::symmetric(20, 12)),
             )
             .show(ctx, |ui| {
+                self.runtime_navigation(ui);
                 self.header(ui);
                 egui::TopBottomPanel::bottom("message-panel")
                     .frame(Frame::new())

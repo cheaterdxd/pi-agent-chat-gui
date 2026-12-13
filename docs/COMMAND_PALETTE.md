@@ -2,6 +2,10 @@
 
 Checkpoint **3/12/2026**, alpha **0.3.0**: **sẵn sàng review**, chưa nghiệm thu native keyboard/visual. **130 test qua, 1 benchmark ignored**, fmt/check/strict offline Clippy và hai locked release builds qua. Không PI/model call mới.
 
+M4a implementation note (current working tree): PI commands from `get_commands` are now searchable in Ctrl+K when the selected connection is committed, idle, non-read-only and owned by the selected session. Results include source/description. Choosing one fills an otherwise-empty text composer; it does not send. Existing draft or image/file pending state is preserved. A Resource center tab presents only observed command/model/thinking metadata and explicit unknown/disabled states; it does not enumerate installed/loaded packages, extensions, skills or MCP. Install/remove/config writes remain out of scope. Added offline fake-PI/headless coverage checks source classes, owner/generation, stale selection, busy/read-only/dialog guards, draft safety and that selection does not send. No native keyboard/visual, real installed-user resources, provider/model or extension-dialog acceptance is claimed. See [PI_ECOSYSTEM_PLAN.md](PI_ECOSYSTEM_PLAN.md) and [COMPATIBILITY.md](COMPATIBILITY.md).
+
+The F06 notes below describe the earlier GUI-only checkpoint: at that checkpoint PI slash commands were not in the palette. Historical test counts, binaries and native-review result are not evidence for this M4a addition.
+
 ## Dùng
 
 **Ctrl+K** mở/đóng Commands từ chat hoặc composer. Gõ để tìm session, project hoặc action; tìm theo từng từ, không phân biệt hoa thường, hỗ trợ Unicode. Truy vấn trống hiện tối đa tám recent sessions trong runtime và các action thường dùng. Không thêm nút thường trực. Arrow Up/Down đổi lựa chọn; Enter mở, Escape/backdrop đóng và khôi phục focus sau khi modal biến mất. Kết quả rỗng không thực thi action khi Enter. Enter được tiêu thụ trước composer; không gửi prompt.

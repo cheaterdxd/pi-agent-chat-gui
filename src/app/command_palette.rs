@@ -12,6 +12,12 @@ pub(super) enum Action {
     NewSession,
     Settings,
     Model,
+    Resources,
+    PiCommand {
+        name: String,
+        owner: String,
+        generation: u64,
+    },
     RunQueue,
     Sidebar,
 }
@@ -129,6 +135,11 @@ impl HarnessApp {
                 "Projects, runtime and example profile settings",
             ),
             (
+                Action::Resources,
+                "Resource center",
+                "Inspect capabilities exposed by the active PI connection",
+            ),
+            (
                 Action::RunQueue,
                 "Run & queue",
                 "Open run details and pending input",
@@ -153,6 +164,43 @@ impl HarnessApp {
                 detail: project.folder.clone(),
                 group: "Projects",
             });
+        }
+        if !self.preview
+            && self.live.connected()
+            && !self.live.read_only
+            && self.live.is_committed()
+            && self.live.ready()
+            && !self.live.has_pending_dialog()
+            && self.live.commands_loaded
+            && self.live.commands_error.is_none()
+            && self.live.owner.as_deref() == Some(self.sessions[self.active].id.as_str())
+        {
+            let owner = self
+                .live
+                .owner
+                .as_ref()
+                .expect("validated live owner")
+                .clone();
+            for command in crate::pi::commands::search(
+                &self.live.commands,
+                self.palette.query.trim().trim_start_matches('/'),
+                8,
+            ) {
+                commands.push(Command {
+                    action: Action::PiCommand {
+                        name: command.name.clone(),
+                        owner: owner.clone(),
+                        generation: self.live.generation,
+                    },
+                    title: format!("/{}", command.name),
+                    detail: if command.description.is_empty() {
+                        command.source.label().to_owned()
+                    } else {
+                        format!("{} · {}", command.source.label(), command.description)
+                    },
+                    group: "PI commands",
+                });
+            }
         }
         commands
     }
@@ -191,7 +239,7 @@ impl HarnessApp {
             let search = ui.add(
                 egui::TextEdit::singleline(&mut self.palette.query)
                     .id(search_id())
-                    .hint_text("Search sessions, projects or actions…")
+                    .hint_text("Search sessions, projects, actions or PI commands…")
                     .desired_width(f32::INFINITY),
             );
             search.widget_info(|| {
@@ -275,7 +323,9 @@ impl HarnessApp {
                 });
             ui.separator();
             ui.label(
-                RichText::new("↑ ↓ navigate · Enter open · Esc close · Ctrl+K")
+                RichText::new(
+                    "↑ ↓ navigate · Enter open · PI command selection fills the composer only; Send remains explicit · Esc close · Ctrl+K",
+                )
                     .small()
                     .color(theme::muted(self.dark)),
             );
@@ -308,6 +358,50 @@ impl HarnessApp {
         }
     }
 
+    fn prepare_pi_command(&mut self, name: &str, owner: &str, generation: u64) {
+        let session_id = &self.sessions[self.active].id;
+        let valid = !self.preview
+            && self.live.connected()
+            && !self.live.read_only
+            && self.live.is_committed()
+            && self.live.ready()
+            && !self.live.has_pending_dialog()
+            && self.live.owner.as_deref() == Some(session_id.as_str())
+            && self.live.owner.as_deref() == Some(owner)
+            && self.live.generation == generation
+            && self.live.commands_loaded
+            && self.live.commands_error.is_none()
+            && self
+                .live
+                .commands
+                .iter()
+                .any(|command| command.name == name);
+        if !valid {
+            self.notice = "PI command catalog or connection changed, or PI is not idle. Refresh Resources when the selected PI session is ready.".into();
+            return;
+        }
+        if !self.sessions[self.active].draft.is_empty() {
+            self.notice = "The composer already contains a draft. It was preserved; clear it before choosing a PI command.".into();
+            self.focus_composer = true;
+            return;
+        }
+        let has_images = self
+            .composer_images
+            .get(session_id)
+            .is_some_and(|images| !images.is_empty());
+        if has_images || self.image_paste_pending.is_some() || self.attachment_send.is_some() {
+            self.notice = "The composer has an image or file pending. Send or remove it before choosing a PI command.".into();
+            self.focus_composer = true;
+            return;
+        }
+        self.sessions[self.active].draft = format!("/{name} ");
+        self.mode = SendMode::Message;
+        self.focus_composer = true;
+        self.workspace_changed();
+        self.flush_workspace(false);
+        self.notice = "Command added to the composer. Review it and choose Send to PI; selection does not execute it.".into();
+    }
+
     pub(super) fn run_palette_action(&mut self, action: Action) {
         match action {
             Action::Session(id) => {
@@ -322,6 +416,12 @@ impl HarnessApp {
             }
             Action::NewSession => self.new_session(),
             Action::Settings => self.open_settings(SettingsTab::Connection),
+            Action::Resources => self.open_settings(SettingsTab::Resources),
+            Action::PiCommand {
+                name,
+                owner,
+                generation,
+            } => self.prepare_pi_command(&name, &owner, generation),
             Action::Model => {
                 self.settings = false;
                 self.setup_expanded = false;

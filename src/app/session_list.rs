@@ -31,7 +31,15 @@ impl HarnessApp {
                     return false;
                 }
                 if query.trim().is_empty() {
-                    !session.archived || self.session_list.show_archived || *index == self.active
+                    !session.archived
+                        || self.session_list.show_archived
+                        || *index == self.active
+                        || self.runtimes.has_attention(&session.id)
+                        || self.runtime_for(&session.id).is_some_and(|runtime| {
+                            runtime.connected()
+                                || runtime.run_started.is_some()
+                                || runtime.dialog.is_some()
+                        })
                 } else {
                     let metadata = format!("{} {}", session.title, session.folder).to_lowercase();
                     query.split_whitespace().all(|word| metadata.contains(word))
@@ -84,16 +92,22 @@ impl HarnessApp {
         if session.archived {
             labels.push("Archived");
         }
-        if self.running.is_some_and(|(running, _)| running == index) {
-            labels.push(if self.preview {
-                "Simulating"
-            } else if self.live.phase == live::Phase::Stopping {
+        let runtime = self.runtime_for(&session.id);
+        if self.preview && self.running.is_some_and(|(running, _)| running == index) {
+            labels.push("Simulating");
+        } else if let Some(runtime) = runtime
+            && runtime.run_started.is_some()
+        {
+            labels.push(if runtime.phase == live::Phase::Stopping {
                 "Stopping"
             } else {
                 "Running"
             });
         } else if session.last_run_error {
             labels.push("Error");
+        }
+        if runtime.is_some_and(|runtime| runtime.dialog.is_some()) {
+            labels.push("Request");
         }
         if session.unseen {
             labels.push("Unseen");

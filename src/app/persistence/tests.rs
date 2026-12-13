@@ -217,7 +217,7 @@ fn restore_resolves_stable_ids_after_reordering_and_stays_disconnected() {
     app.dark = true;
     app.navigation_open = false;
     app.pi_path = "D:/Portable PI/pi.exe".into();
-    app.live.read_only = false;
+    app.launch_read_only = false;
     let mut saved = app.workspace_snapshot();
     saved.projects.reverse();
     saved.sessions.reverse();

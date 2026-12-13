@@ -7,6 +7,7 @@ mod tests;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SettingsTab {
     Connection,
+    Resources,
     Projects,
     Providers,
     Profiles,
@@ -19,7 +20,12 @@ impl SettingsTab {
     const GROUPS: [(&str, &[Self]); 3] = [
         (
             "PI & agent",
-            &[Self::Connection, Self::Providers, Self::Profiles],
+            &[
+                Self::Connection,
+                Self::Resources,
+                Self::Providers,
+                Self::Profiles,
+            ],
         ),
         ("Workspace", &[Self::Projects]),
         ("Application", &[Self::Appearance, Self::Data, Self::About]),
@@ -28,6 +34,7 @@ impl SettingsTab {
     fn label(self) -> &'static str {
         match self {
             Self::Connection => "PI connection",
+            Self::Resources => "Resource center",
             Self::Projects => "Projects",
             Self::Providers => "Model providers",
             Self::Profiles => "Agent profiles",
@@ -521,7 +528,7 @@ impl HarnessApp {
         ui.add_space(16.0);
         ui.separator();
         ui.strong("Typography & licenses");
-        egui::CollapsingHeader::new("Be Vietnam Pro · font license").show(ui, |ui| {
+        egui::CollapsingHeader::new("Source Sans 3 · font license").show(ui, |ui| {
             ui.add(
                 egui::Label::new(include_str!("../../assets/fonts/OFL.txt"))
                     .selectable(true)
@@ -533,6 +540,7 @@ impl HarnessApp {
     fn settings_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         match self.settings_tab {
             SettingsTab::Connection => self.connection_settings(ui, ctx),
+            SettingsTab::Resources => self.resource_center_settings(ui),
             SettingsTab::Appearance => self.appearance_settings(ui, ctx),
             SettingsTab::Data => {
                 ui.heading("Local data");

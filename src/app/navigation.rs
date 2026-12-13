@@ -191,12 +191,12 @@ impl HarnessApp {
         ui.label(RichText::new("Run status").family(theme::semibold()));
         Self::badge(
             ui,
-            if self.running.is_some() {
+            if self.viewed_running() {
                 "Simulating a reply"
             } else {
                 "Idle · preview only"
             },
-            if self.running.is_some() {
+            if self.viewed_running() {
                 theme::GREEN
             } else {
                 theme::AMBER

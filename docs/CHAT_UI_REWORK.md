@@ -1,5 +1,7 @@
 # Chat layout and Vietnamese typography rework
 
+This document records the earlier chat-layout pass and its Be Vietnam Pro evidence. The current font is **Source Sans 3**; see [TYPOGRAPHY.md](TYPOGRAPHY.md) for the new selection, source pin and verification boundaries. Screenshots and artifact hashes below belong to their original checkpoint.
+
 ## Brief and design decision
 
 The user reports excessive permanent text, weak button contrast and configuration panels that squeeze the chat. The follow-up explicitly requests a different font that supports Vietnamese. This pass changes presentation and interaction placement, preserving the existing PI/RPC lifecycle.

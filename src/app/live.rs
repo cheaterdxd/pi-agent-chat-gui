@@ -1,8 +1,12 @@
 use super::*;
-use crate::pi::{self, Bridge, Event, ToolRun, launcher};
+mod extension_text;
+use extension_text::ExtensionText;
+mod reducer;
+use crate::pi::{self, Bridge, ToolRun, launcher};
+pub(super) use reducer::Reducer;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::{Path, PathBuf},
 };
 
@@ -18,10 +22,14 @@ pub(super) enum Phase {
     Error,
 }
 #[derive(Debug)]
-enum Pending {
+pub(super) enum Pending {
     Bootstrap(&'static str),
     Refresh(&'static str),
     Usage {
+        bootstrap: bool,
+        revision: u64,
+    },
+    State {
         bootstrap: bool,
         revision: u64,
     },
@@ -29,6 +37,7 @@ enum Pending {
         text: String,
         wire_text: String,
         during_run: bool,
+        revision: u64,
         after_message: usize,
         image_ids: Vec<u64>,
     },
@@ -39,12 +48,20 @@ enum Pending {
     SetThinking,
     Commands,
 }
+#[derive(Clone)]
+pub(super) struct DialogRequest {
+    pub request: Value,
+    pub received_at: Instant,
+    deadline: Option<Instant>,
+    bytes: usize,
+}
 #[derive(Default)]
 pub(super) struct Live {
     pub bridge: Option<Bridge>,
     pub phase: Phase,
     pub generation: u64,
     pub run_revision: u64,
+    pub has_run_output: bool,
     pub read_only: bool,
     pub skip_project: bool,
     pub pid: Option<u32>,
@@ -53,6 +70,7 @@ pub(super) struct Live {
     pub thinking: String,
     pub models: Vec<Value>,
     pub levels: Vec<String>,
+    pub extension_text: ExtensionText,
     pub commands: Vec<pi::commands::Command>,
     pub commands_error: Option<String>,
     pub commands_loaded: bool,
@@ -64,16 +82,128 @@ pub(super) struct Live {
     compacting: bool,
     pub error: String,
     pub diagnostics: String,
-    pub next_session: Option<usize>,
-    pub dialog: Option<Value>,
+    pub dialog: Option<DialogRequest>,
+    dialog_queue: VecDeque<DialogRequest>,
+    pub dialog_deferred: bool,
     pub dialog_text: String,
-    binding: Option<usize>,
+    pub owner: Option<String>,
+    pub notice: String,
+    pub mode: Option<SendMode>,
+    pub run_started: Option<Instant>,
+    pub leases: Option<super::runtime::IdentityLeases>,
+    pub identity_check: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    validated_file: Option<String>,
+    checking_file: Option<String>,
+    identity_has_messages: bool,
+    identity_checked_messages: bool,
+    pub close_since: Option<Instant>,
+    pub close_stop_requested: bool,
+    pub close_failed: Option<String>,
     committed: bool,
     pending: HashMap<String, Pending>,
     message_index: Option<usize>,
     blocks: BTreeMap<u64, String>,
 }
 impl Live {
+    pub fn for_session(id: String, read_only: bool, skip_project: bool) -> Self {
+        Self {
+            owner: Some(id),
+            read_only,
+            skip_project,
+            ..Self::default()
+        }
+    }
+    fn check_reported_file(&mut self, file: &str, has_messages: bool) -> Result<bool, String> {
+        if self.identity_check.is_some() {
+            if self.checking_file.as_deref() != Some(file) {
+                return Err("PI changed its conversation file during identity verification. Connection stopped; your saved reference is preserved.".into());
+            }
+            self.identity_has_messages |= has_messages;
+            return Ok(false);
+        }
+        let Some(leases) = self.leases.clone() else {
+            self.validated_file = Some(file.into());
+            return Ok(true);
+        };
+        self.checking_file = Some(file.into());
+        self.identity_has_messages = has_messages;
+        self.identity_checked_messages = has_messages;
+        let file = file.to_owned();
+        let generation = self.generation;
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        self.identity_check = Some(receive);
+        if let Err(error) = std::thread::Builder::new()
+            .name("pi-gui-file-identity".into())
+            .spawn(move || {
+                let _ = send.send(leases.reported_file(generation, &file, has_messages));
+            })
+        {
+            let (send, receive) = std::sync::mpsc::sync_channel(1);
+            let _ = send.send(Err(format!("Could not verify PI file identity: {error}")));
+            self.identity_check = Some(receive);
+        }
+        Ok(false)
+    }
+    #[cfg(test)]
+    pub(super) fn push_dialog(&mut self, request: Value) -> Result<(), String> {
+        self.push_dialog_at(request, Instant::now())
+    }
+    fn push_dialog_at(&mut self, request: Value, received_at: Instant) -> Result<(), String> {
+        let id = request["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or("PI dialog has no valid request ID.")?;
+        let retained = self.dialog.iter().chain(&self.dialog_queue);
+        if retained.clone().any(|dialog| dialog.request["id"] == id) {
+            return Ok(());
+        }
+        let bytes = request.to_string().len();
+        let total = retained.clone().map(|dialog| dialog.bytes).sum::<usize>();
+        if retained.count() >= 16 || total.saturating_add(bytes) > 256 * 1024 {
+            return Err("PI extension dialogs exceeded the 16-request / 256 KiB limit. This connection was stopped; no response was sent.".into());
+        }
+        let deadline = request["timeout"]
+            .as_u64()
+            .and_then(|ms| received_at.checked_add(Duration::from_millis(ms)));
+        self.dialog_queue.push_back(DialogRequest {
+            received_at,
+            request,
+            deadline,
+            bytes,
+        });
+        self.advance_dialog();
+        Ok(())
+    }
+    fn advance_dialog(&mut self) {
+        if self.dialog.is_none() {
+            self.dialog = self.dialog_queue.pop_front();
+            self.dialog_text = self
+                .dialog
+                .as_ref()
+                .and_then(|dialog| dialog.request["prefill"].as_str())
+                .unwrap_or_default()
+                .into();
+            self.dialog_deferred = false;
+        }
+    }
+    pub fn expire_dialogs(&mut self) {
+        let now = Instant::now();
+        let expired =
+            |dialog: &DialogRequest| dialog.deadline.is_some_and(|deadline| deadline <= now);
+        let current = self.dialog.as_ref().is_some_and(expired);
+        self.dialog_queue.retain(|dialog| !expired(dialog));
+        if current {
+            self.dialog = None;
+            self.notice = "PI request deadline passed. No response was sent.".into();
+        }
+        self.advance_dialog();
+    }
+    pub(super) fn clear_dialogs(&mut self) {
+        self.dialog = None;
+        self.dialog_queue.clear();
+        self.dialog_text.clear();
+        self.dialog_deferred = false;
+    }
     pub fn label(&self) -> &'static str {
         match self.phase {
             Phase::Offline => "PI disconnected",
@@ -88,16 +218,23 @@ impl Live {
     pub fn connected(&self) -> bool {
         self.bridge.is_some()
     }
+    pub fn is_committed(&self) -> bool {
+        self.committed
+    }
+    pub fn has_pending_dialog(&self) -> bool {
+        self.dialog.is_some() || !self.dialog_queue.is_empty() || self.dialog_deferred
+    }
     pub fn ready(&self) -> bool {
         self.phase == Phase::Ready
+            && self.identity_check.is_none()
             && self
                 .pending
                 .values()
                 .all(|pending| matches!(pending, Pending::Commands))
     }
-    pub fn visible_stats(&self, session: usize) -> Option<&super::context_meter::UsageStats> {
+    pub fn visible_stats(&self, session: &str) -> Option<&super::context_meter::UsageStats> {
         if self.committed
-            && self.binding == Some(session)
+            && self.owner.as_deref() == Some(session)
             && matches!(self.phase, Phase::Ready | Phase::Busy | Phase::Stopping)
         {
             self.stats.as_ref()
@@ -107,11 +244,11 @@ impl Live {
     }
     pub(super) fn release_offline_binding(&mut self) {
         debug_assert!(!self.connected());
-        self.binding = None;
+        self.owner = None;
         self.committed = false;
-        self.next_session = None;
         self.message_index = None;
         self.pending.clear();
+        self.extension_text = ExtensionText::default();
         self.commands.clear();
         self.commands_error = None;
         self.commands_loaded = false;
@@ -148,54 +285,55 @@ impl HarnessApp {
         app.project_name = name;
         app.project_folder = folder;
         app.pi_path = "auto".into();
+        app.live.owner = Some(app.sessions[0].id.clone());
         app.live.read_only = true;
         app.live.skip_project = true;
         app.notice = "Connect PI to start a real session. Read-only test mode uses your installed PI model/auth configuration.".into();
         app
     }
     fn request_live(&mut self, value: Value, pending: Pending) -> Result<(), String> {
-        let bridge = self.live.bridge.as_mut().ok_or("PI is disconnected.")?;
-        let id = bridge.request(value)?;
-        // A process generation alone cannot reject a pre-compaction/model-change
-        // stats reply. Capture the usage revision at request time as well.
-        let pending = match pending {
-            Pending::Bootstrap("get_session_stats") => Pending::Usage {
-                bootstrap: true,
-                revision: self.live.usage_revision,
-            },
-            Pending::Refresh("get_session_stats") => Pending::Usage {
-                bootstrap: false,
-                revision: self.live.usage_revision,
-            },
-            pending => pending,
-        };
-        self.live.pending.insert(id, pending);
-        Ok(())
+        self.reduce_viewed(|r| r.request_live(value, pending))
     }
     pub(super) fn connect_live(&mut self, ctx: &egui::Context) {
         self.start_live_for(ctx, self.active);
     }
     fn start_live_for(&mut self, ctx: &egui::Context, target: usize) {
-        if self.live.connected() {
+        if self.packages.busy() {
+            self.notice = "Wait for the package operation before connecting.".into();
+            return;
+        }
+        if self.preview
+            || self.workspace_loading()
+            || self.workspace_closing()
+            || self.workspace_allow_close()
+            || target != self.active
+            || self.live.connected()
+        {
+            return;
+        }
+        if self.owned_runtime_count() >= super::runtime::MAX_CONNECTIONS {
+            self.notice = "Both PI connections are occupied. Open a connected session and disconnect it before connecting another.".into();
             return;
         }
         let selector = self.pi_path.clone();
         let session = &self.sessions[target];
         let cwd = PathBuf::from(&session.folder);
         let session_file = session.pi_file.clone();
-        let read_only = self.live.read_only;
-        let skip_project_resources = self.live.skip_project;
-        self.live.binding = Some(target);
-        self.live.committed = false;
-        self.live.generation += 1;
+        let read_only = self.launch_read_only;
+        let skip_project_resources = self.launch_skip_project;
+        let generation = self.runtimes.allocate_generation();
+        let leases = self.runtimes.leases.clone();
+        self.live = Live {
+            owner: Some(session.id.clone()),
+            generation,
+            read_only,
+            skip_project: skip_project_resources,
+            phase: Phase::Starting,
+            leases: Some(leases.clone()),
+            ..Live::default()
+        };
         let launch = move || {
-            if let Some(file) = &session_file
-                && !PathBuf::from(file).is_file()
-            {
-                return Err(format!(
-                    "Saved PI conversation file is missing or inaccessible: {file}. Your draft is preserved. Restore the file or create a new GUI session; no replacement conversation was started."
-                ));
-            }
+            leases.reserve(generation, &cwd, session_file.as_deref())?;
             Ok(launcher::Launch {
                 executable: launcher::locate(&selector)?,
                 cwd,
@@ -205,28 +343,18 @@ impl HarnessApp {
                 session_dir: launcher::session_directory(),
             })
         };
-        self.live.error.clear();
-        self.live.diagnostics.clear();
-        self.live.pending.clear();
-        self.live.models.clear();
-        self.live.levels.clear();
-        self.live.commands.clear();
-        self.live.commands_error = None;
-        self.live.commands_loaded = false;
-        self.live.commands_requested = false;
-        self.live.attachment_recovery.clear();
-        self.live.stats = None;
-        self.live.compacting = false;
-        self.live.usage_revision = 0;
-        self.live.pid = None;
-        self.live.dialog = None;
-        self.live.message_index = None;
-        self.live.phase = Phase::Starting;
-        self.live.bridge = Some(Bridge::start(self.live.generation, launch, ctx.clone()));
+        self.live.bridge = Some(Bridge::start_with_budget(
+            generation,
+            launch,
+            ctx.clone(),
+            self.runtimes.transport_budget.clone(),
+        ));
         self.notice = "Starting owned PI process and reading its state…".into();
     }
     pub(super) fn disconnect_live(&mut self) {
         self.cancel_attachment_send();
+        self.live.clear_dialogs();
+        self.live.extension_text = ExtensionText::default();
         self.live.commands.clear();
         self.live.commands_loaded = false;
         self.autocomplete.close();
@@ -272,6 +400,10 @@ impl HarnessApp {
     }
 
     fn validate_live_submission(&mut self, text: &str) -> Option<bool> {
+        if !self.live.committed || self.live.identity_check.is_some() {
+            self.notice = "Wait for this PI connection and its conversation identity to be verified before sending.".into();
+            return None;
+        }
         if self.active_image_paste_pending() {
             self.notice = "Wait for clipboard image preparation to finish, then send again. Your draft is preserved.".into();
             return None;
@@ -385,6 +517,7 @@ impl HarnessApp {
                 text: recovery.clone(),
                 wire_text: payload.clone(),
                 during_run: busy,
+                revision: self.live.run_revision,
                 after_message: self.sessions[self.active].messages.len(),
                 image_ids,
             },
@@ -396,7 +529,7 @@ impl HarnessApp {
                 self.sessions[self.active].draft.clear();
                 self.workspace_changed();
                 self.flush_workspace(false);
-                self.running = Some((self.active, Instant::now()));
+                self.live.run_started.get_or_insert(Instant::now());
                 self.live.phase = Phase::Busy;
                 self.notice = "Sent to PI; waiting for acceptance and run events…".into();
             }
@@ -480,31 +613,8 @@ impl HarnessApp {
         self.attachment_send.take();
     }
     pub(super) fn retry_live_commands(&mut self) {
-        if self.live.read_only
-            || !self.live.connected()
-            || !self.live.committed
-            || !matches!(self.live.phase, Phase::Ready | Phase::Busy)
-            || self
-                .live
-                .pending
-                .values()
-                .any(|pending| matches!(pending, Pending::Commands))
-        {
-            return;
-        }
-        self.live.commands_loaded = false;
-        self.live.commands.clear();
-        self.live.commands_error = None;
-        self.live.commands_requested = true;
-        if let Err(error) = self.request_live(json!({"type":"get_commands"}), Pending::Commands) {
-            self.live.commands_loaded = true;
-            self.live.commands_error = Some(error.clone());
-            self.notice = format!(
-                "PI slash-command discovery failed; you can still type commands manually. {error}"
-            );
-        }
+        self.reduce_viewed(|r| r.retry_live_commands());
     }
-
     pub(super) fn stop_live(&mut self) {
         self.cancel_attachment_send();
         if self.live.phase != Phase::Busy {
@@ -520,7 +630,7 @@ impl HarnessApp {
     fn can_clear_live_queue(&self) -> bool {
         self.live.connected()
             && self.live.committed
-            && self.live.binding == Some(self.active)
+            && self.live.owner.as_deref() == Some(self.sessions[self.active].id.as_str())
             && matches!(self.live.phase, Phase::Ready | Phase::Busy)
             && !self.workspace_loading()
             && !self.workspace_closing()
@@ -562,659 +672,43 @@ impl HarnessApp {
         self.notice = "Recovered text appended to the composer. Review the text and send mode, then send explicitly.".into();
         self.workspace_changed();
     }
+    #[cfg(test)]
     fn refresh_live(&mut self, kind: &'static str) {
-        if let Err(error) = self.request_live(json!({"type":kind}), Pending::Refresh(kind)) {
-            self.notice = error;
-        }
+        self.reduce_viewed(|r| r.refresh_live(kind));
     }
     fn live_error(&mut self, error: String) {
         self.cancel_attachment_send();
-        self.workspace_changed();
-        let index = self.live.binding.unwrap_or(self.active);
-        self.sessions[index].last_run_error = true;
-        self.sessions[index].unseen = true;
-        for (_, pending) in self.live.pending.drain() {
-            if let Pending::Prompt {
-                text,
-                wire_text,
-                after_message,
-                ..
-            } = pending
-                && !text.is_empty()
-                && !self.sessions[index]
-                    .messages
-                    .get(after_message..)
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|message| {
-                        message.user && (message.text == text || message.text == wire_text)
-                    })
-            {
-                self.sessions[index].recovered.push(text);
-            }
-        }
-        self.clear_tool_activity();
-        self.live.phase = Phase::Error;
-        self.live.error = error.clone();
-        self.notice = error;
-        self.running = None;
-        if let Some(bridge) = &self.live.bridge {
-            bridge.disconnect();
-        }
+        self.reduce_viewed(|r| r.live_error(error));
     }
-    pub(super) fn poll_live(&mut self, ctx: &egui::Context) {
-        let events = self
-            .live
-            .bridge
-            .as_mut()
-            .map(Bridge::poll)
-            .unwrap_or_default();
-        for envelope in events {
-            if envelope.generation != self.live.generation {
-                continue;
-            }
-            match envelope.event {
-                Event::Started { pid, executable } => {
-                    self.live.pid = Some(pid);
-                    self.live.executable = executable;
-                    for kind in [
-                        "get_state",
-                        "get_messages",
-                        "get_available_models",
-                        "get_available_thinking_levels",
-                        "get_session_stats",
-                    ] {
-                        if let Err(error) =
-                            self.request_live(json!({"type":kind}), Pending::Bootstrap(kind))
-                        {
-                            self.live_error(error);
-                            break;
-                        }
-                    }
-                }
-                Event::Record(record) => self.consume_live(record),
-                Event::Diagnostic(text) => self.live.diagnostics = text,
-                Event::RequestTimeout { id, command } => {
-                    if command == "get_commands"
-                        && matches!(self.live.pending.remove(&id), Some(Pending::Commands))
-                    {
-                        self.live.commands_loaded = true;
-                        let error = "PI slash-command discovery timed out. You can still type commands manually.".to_owned();
-                        self.live.commands_error = Some(error.clone());
-                        self.notice = error;
-                    }
-                }
-                Event::Fault(error) => self.live_error(error),
-                Event::Exited { code, requested } => {
-                    self.clear_tool_activity();
-                    self.running = None;
-                    self.live.pid = None;
-                    if !requested && self.live.phase != Phase::Error {
-                        self.live_error(format!(
-                            "PI exited unexpectedly ({code:?}). The task was not replayed."
-                        ));
-                    } else if self.live.phase != Phase::Error {
-                        self.live.phase = Phase::Offline;
-                        self.notice =
-                            "PI disconnected. Its session history remains in PI's session file."
-                                .into();
-                    }
-                }
-            }
-        }
-        let finished = self.live.bridge.as_ref().is_some_and(Bridge::finished);
-        if finished {
-            // Drain once more before removing the generation; a worker may have just queued Exited.
-            let trailing = self
-                .live
-                .bridge
-                .as_mut()
-                .map(Bridge::poll)
-                .unwrap_or_default();
-            for envelope in trailing {
-                match envelope.event {
-                    Event::Record(value) => self.consume_live(value),
-                    Event::Fault(error) => self.live_error(error),
-                    Event::Diagnostic(text) => self.live.diagnostics = text,
-                    _ => {}
-                }
-            }
-            self.clear_tool_activity();
-            self.live.bridge.take();
-            self.live.pid = None;
-            self.running = None;
-            if self.live.phase != Phase::Error {
-                self.live.phase = Phase::Offline;
-            }
-            if let Some(index) = self.live.next_session.take()
-                && self.live.phase != Phase::Error
-            {
-                self.start_live_for(ctx, index);
-            }
-        }
-        if self.live.connected() {
-            ctx.request_repaint_after(Duration::from_millis(if self.live.phase == Phase::Busy {
-                40
-            } else {
-                200
-            }));
-        }
-    }
-    fn consume_live(&mut self, record: Value) {
-        // Bind every record to its process generation. Commit the visible selection
-        // only after all target state/history/catalog requests have succeeded.
-        let metadata = record["type"] == "response"
-            || (record["type"] == "message_start" && record["message"]["role"] == "user")
-            || (record["type"] == "extension_ui_request" && record["method"] == "set_editor_text");
-        let committed = self.live.committed;
-        let visible = self.active;
-        self.active = self.live.binding.unwrap_or(visible);
-        self.consume_bound_live(record);
-        if !self.live.committed {
-            self.active = visible;
-        }
-        if metadata {
-            self.workspace_changed();
-        }
-        if !committed && self.live.committed {
-            self.flush_workspace(false);
-        }
-    }
-    fn consume_bound_live(&mut self, record: Value) {
-        match record["type"].as_str().unwrap_or_default() {
-            "response" => self.live_response(&record),
-            "agent_start" => {
-                self.live.run_revision = self.live.run_revision.wrapping_add(1);
-                if !matches!(self.live.phase, Phase::Error | Phase::Disconnecting) {
-                    self.live.phase = Phase::Busy;
-                    self.sessions[self.active].last_run_error = false;
-                    self.running.get_or_insert((self.active, Instant::now()));
-                }
-            }
-            "agent_settled" => {
-                self.live.run_revision = self.live.run_revision.wrapping_add(1);
-                self.clear_tool_activity();
-                self.running = None;
-                if !matches!(self.live.phase, Phase::Disconnecting | Phase::Error) {
-                    self.live.phase = Phase::Ready;
-                } else {
-                    return;
-                }
-                self.notice = if record["aborted"] == true {
-                    "PI run stopped. Cleared queued messages are available in Run & queue.".into()
-                } else {
-                    "PI run settled. No automatic work remains; inspect the response for provider/tool errors.".into()
-                };
-                self.refresh_live("get_state");
-                self.refresh_live("get_session_stats");
-            }
-            "queue_update" => {
-                if let Some(queue) = crate::pi::queue_snapshot(&record) {
-                    self.sessions[self.active].queue = queue;
-                }
-            }
-            "message_start" => {
-                let message = &record["message"];
-                if matches!(message["role"].as_str(), Some("assistant" | "user")) {
-                    self.live.blocks.clear();
-                    let text = pi::content_text(&message["content"]);
-                    let user = message["role"] == "user";
-                    if user
-                        && self.sessions[self.active].messages.is_empty()
-                        && !self.sessions[self.active].title_locked
-                    {
-                        let original = self
-                            .live
-                            .attachment_recovery
-                            .iter()
-                            .find(|(wire, _)| wire == &text)
-                            .map_or(text.as_str(), |(_, draft)| draft.as_str());
-                        self.sessions[self.active].title = if original.trim().is_empty()
-                            && pi::content_image_count(&message["content"]) > 0
-                        {
-                            "Image message".into()
-                        } else {
-                            original.chars().take(36).collect()
-                        };
-                        self.sessions[self.active].title_locked = true;
-                    }
-                    self.live.message_index = Some(self.sessions[self.active].messages.len());
-                    let mut entry = Message::new(user, text);
-                    entry.image_count = pi::content_image_count(&message["content"]);
-                    self.sessions[self.active].messages.push(entry);
-                }
-            }
-            "message_update" => {
-                let event = &record["assistantMessageEvent"];
-                let index = event["contentIndex"].as_u64().unwrap_or(0);
-                match event["type"].as_str() {
-                    Some("text_delta") => self
-                        .live
-                        .blocks
-                        .entry(index)
-                        .or_default()
-                        .push_str(event["delta"].as_str().unwrap_or_default()),
-                    Some("text_end") => {
-                        self.live.blocks.insert(
-                            index,
-                            event["content"].as_str().unwrap_or_default().to_owned(),
-                        );
-                    }
-                    _ => return,
-                }
-                if let Some(index) = self.live.message_index {
-                    self.sessions[self.active].messages[index].text = self
-                        .live
-                        .blocks
-                        .values()
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                }
-            }
-            "message_end" => {
-                let message = &record["message"];
-                if message["role"] == "assistant" {
-                    self.sessions[self.active].unseen = true;
-                    self.sessions[self.active].last_run_error |= message["stopReason"] == "error"
-                        || message["errorMessage"].as_str().is_some();
-                }
-                if matches!(message["role"].as_str(), Some("assistant" | "user")) {
-                    let mut text = pi::content_text(&message["content"]);
-                    if let Some(error) = message["errorMessage"].as_str() {
-                        text.push_str(&format!("\nPI error: {error}"));
-                        self.notice = format!("PI reported: {error}");
-                    }
-                    if let Some(index) = self.live.message_index.take() {
-                        self.sessions[self.active].messages[index].text = text;
-                        self.sessions[self.active].messages[index].image_count =
-                            pi::content_image_count(&message["content"]);
-                    } else {
-                        let mut entry = Message::new(message["role"] == "user", text);
-                        entry.image_count = pi::content_image_count(&message["content"]);
-                        self.sessions[self.active].messages.push(entry);
-                    }
-                }
-            }
-            "tool_execution_start" | "tool_execution_update" | "tool_execution_end" => {
-                self.consume_tool(&record)
-            }
-            "extension_ui_request" => match record["method"].as_str() {
-                Some("select" | "confirm" | "input" | "editor") => {
-                    self.live.dialog_text =
-                        record["prefill"].as_str().unwrap_or_default().to_owned();
-                    self.live.dialog = Some(record);
-                }
-                Some("notify") => {
-                    self.notice = record["message"].as_str().unwrap_or_default().to_owned()
-                }
-                Some("set_editor_text") => {
-                    let returned = record["text"].as_str().unwrap_or_default();
-                    let text = self
-                        .live
-                        .attachment_recovery
-                        .iter()
-                        .find(|(wire, _)| wire == returned)
-                        .map_or(returned, |(_, draft)| draft.as_str());
-                    if self.sessions[self.active].draft.is_empty() {
-                        self.sessions[self.active].draft = text.into();
-                    } else {
-                        self.sessions[self.active].recovered.push(text.into());
-                    }
-                }
-                _ => {}
-            },
-            "auto_retry_start" => {
-                self.notice = format!(
-                    "PI retry {}: {}",
-                    record["attempt"],
-                    record["errorMessage"].as_str().unwrap_or_default()
-                )
-            }
-            "compaction_start" => {
-                self.live.compacting = true;
-                self.live.invalidate_usage();
-                self.notice = "PI is compacting context…".into();
-            }
-            "compaction_end" => {
-                self.live.compacting = false;
-                self.live.invalidate_usage();
-                if !matches!(
-                    self.live.phase,
-                    Phase::Error | Phase::Disconnecting | Phase::Offline
-                ) {
-                    self.refresh_live("get_session_stats");
-                }
-            }
-            "extension_error" => {
-                self.notice = format!(
-                    "PI extension error: {}",
-                    record["error"].as_str().unwrap_or_default()
-                )
-            }
-            _ => {}
-        }
-    }
-    fn clear_tool_activity(&mut self) {
-        let index = self.live.binding.unwrap_or(self.active);
-        for tool in &mut self.sessions[index].tools {
-            tool.active = false;
-        }
-    }
-    fn consume_tool(&mut self, record: &Value) {
-        let Some(id) = record["toolCallId"].as_str().filter(|id| !id.is_empty()) else {
-            return;
-        };
-        let tools = &mut self.sessions[self.active].tools;
-        let index = tools
-            .iter()
-            .position(|tool| tool.id == id)
-            .unwrap_or_else(|| {
-                tools.push(ToolRun {
-                    id: id.into(),
-                    ..ToolRun::default()
-                });
-                tools.len() - 1
-            });
-        let tool = &mut tools[index];
-        if tool.finished && record["type"] != "tool_execution_end" {
-            return;
-        }
-        tool.name = record["toolName"].as_str().unwrap_or(&tool.name).to_owned();
-        tool.set_input(&record["args"]);
-        if record["type"] == "tool_execution_end" {
-            tool.set_result(&record["result"], true);
-            tool.error = record["isError"] == true;
-            tool.duration_ms = record["durationMs"].as_u64();
-        } else {
-            tool.active = true;
-            tool.set_result(&record["partialResult"], false);
-        }
-        if tool.error {
-            self.sessions[self.active].last_run_error = true;
-            self.sessions[self.active].unseen = true;
-        }
-    }
+    #[cfg(test)]
     fn load_live_data(&mut self, kind: &str, data: &Value) {
-        match kind {
-            "get_state" => {
-                self.live.model = if let (Some(provider), Some(id)) = (
-                    data["model"]["provider"].as_str(),
-                    data["model"]["id"].as_str(),
-                ) {
-                    format!("{provider}/{id}")
-                } else {
-                    "No model selected".into()
-                };
-                self.live.thinking = data["thinkingLevel"].as_str().unwrap_or("off").into();
-                self.sessions[self.active].live_model = Some(self.live.model.clone());
-                self.sessions[self.active].live_thinking = self.live.thinking.clone();
-                if let Some(file) = data["sessionFile"].as_str()
-                    && data["messageCount"].as_u64().is_some_and(|count| count > 0)
-                {
-                    self.sessions[self.active].pi_file = Some(file.into());
-                }
-                if data["isStreaming"] == true && self.live.phase != Phase::Stopping {
-                    self.running = Some((self.active, Instant::now()));
-                    self.live.phase = Phase::Busy;
-                }
-            }
-            "get_available_models" => {
-                self.live.models = data["models"].as_array().cloned().unwrap_or_default()
-            }
-            "get_available_thinking_levels" => {
-                self.live.levels = data["levels"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect()
-            }
-            "get_messages" => {
-                self.sessions[self.active].last_run_error = data["messages"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .rev()
-                    .take_while(|message| message["role"] != "user")
-                    .any(|message| {
-                        message["stopReason"] == "error"
-                            || message["isError"] == true
-                            || message["errorMessage"].as_str().is_some()
-                    });
-                let messages = data["messages"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|message| {
-                        if !matches!(message["role"].as_str(), Some("user" | "assistant")) {
-                            return None;
-                        }
-                        let mut text = pi::content_text(&message["content"]);
-                        if let Some(error) = message["errorMessage"].as_str() {
-                            text.push_str(&format!("\nPI error: {error}"));
-                        }
-                        let mut entry = Message::new(message["role"] == "user", text);
-                        entry.image_count = pi::content_image_count(&message["content"]);
-                        Some(entry)
-                    })
-                    .collect();
-                self.sessions[self.active].replace_messages(messages);
-                let mut tools = Vec::new();
-                for message in data["messages"].as_array().into_iter().flatten() {
-                    if message["role"] == "assistant" {
-                        for block in message["content"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter(|v| v["type"] == "toolCall")
-                        {
-                            let Some(id) = block["id"].as_str().filter(|id| !id.is_empty()) else {
-                                continue;
-                            };
-                            let mut tool = ToolRun {
-                                id: id.into(),
-                                name: block["name"].as_str().unwrap_or_default().into(),
-                                ..ToolRun::default()
-                            };
-                            tool.set_input(&block["arguments"]);
-                            tools.push(tool);
-                        }
-                    } else if message["role"] == "toolResult" {
-                        let Some(id) = message["toolCallId"].as_str().filter(|id| !id.is_empty())
-                        else {
-                            continue;
-                        };
-                        let index =
-                            tools
-                                .iter()
-                                .position(|tool| tool.id == id)
-                                .unwrap_or_else(|| {
-                                    tools.push(ToolRun {
-                                        id: id.into(),
-                                        name: message["toolName"]
-                                            .as_str()
-                                            .unwrap_or_default()
-                                            .into(),
-                                        ..ToolRun::default()
-                                    });
-                                    tools.len() - 1
-                                });
-                        let tool = &mut tools[index];
-                        tool.set_result(message, true);
-                        tool.error = message["isError"] == true;
-                        tool.duration_ms = message["durationMs"].as_u64();
-                    }
-                }
-                self.sessions[self.active].tools = tools;
-                self.live.message_index = None;
-            }
-            "get_session_stats" => {
-                self.live.stats = super::context_meter::UsageStats::parse(data);
-                if self.live.compacting
-                    && let Some(stats) = &mut self.live.stats
-                {
-                    stats.clear_estimate();
-                }
-            }
-            _ => {}
-        }
+        self.reduce_viewed(|r| r.load_live_data(kind, data));
     }
-    fn recover_queue(&mut self, data: &Value) {
-        for key in ["steering", "followUp"] {
-            for text in data[key]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-            {
-                let recovered = self
-                    .live
-                    .attachment_recovery
+    #[cfg(test)]
+    fn consume_live(&mut self, record: Value) {
+        let index = self
+            .live
+            .owner
+            .as_ref()
+            .and_then(|owner| {
+                self.sessions
                     .iter()
-                    .find(|(wire, _)| wire == text)
-                    .map_or(text, |(_, draft)| draft.as_str());
-                self.sessions[self.active].recovered.push(recovered.into());
-            }
-        }
-        // Only queue_update owns the current snapshot. A newer item may have arrived
-        // after the clear event but before this response; never erase it on ACK.
-    }
-    fn live_response(&mut self, record: &Value) {
-        let id = record["id"].as_str().unwrap_or_default();
-        let Some(pending) = self.live.pending.remove(id) else {
-            return;
-        };
-        let outdated_usage = matches!(&pending, Pending::Usage { revision, .. } if *revision != self.live.usage_revision);
-        if record["success"] != true && !outdated_usage {
-            let error = record["error"]
-                .as_str()
-                .unwrap_or("PI command failed.")
-                .to_owned();
-            if let Pending::Prompt {
-                text, during_run, ..
-            } = pending
-            {
-                if !text.is_empty() {
-                    self.sessions[self.active].recovered.push(text);
-                }
-                self.refresh_live("get_state");
-                if !during_run {
-                    self.running = None;
-                    self.live.phase = Phase::Ready;
-                }
-                self.notice = error;
-            } else if matches!(pending, Pending::Commands) {
-                self.live.commands_loaded = true;
-                self.live.commands_error = Some(error.clone());
-                self.notice = format!(
-                    "PI slash-command discovery failed; you can still type commands manually. {error}"
-                );
-            } else if matches!(
-                pending,
-                Pending::SetModel | Pending::SetThinking | Pending::ClearQueue
-            ) {
-                self.notice = error;
-            } else {
-                self.live_error(error);
-            }
-            return;
-        }
-        let data = &record["data"];
-        match pending {
-            Pending::Bootstrap(kind) | Pending::Refresh(kind) => self.load_live_data(kind, data),
-            Pending::Usage { revision, .. } => {
-                if revision == self.live.usage_revision {
-                    self.load_live_data("get_session_stats", data);
-                }
-            }
-            Pending::Prompt { image_ids, .. } => {
-                let session_id = self.sessions[self.active].id.clone();
-                self.remove_composer_images(&session_id, &image_ids);
-                self.notice = format!(
-                    "PI prompt disposition: {}",
-                    data["disposition"].as_str().unwrap_or("accepted")
-                );
-                if data["disposition"] == "handled" {
-                    self.running = None;
-                    self.live.phase = Phase::Ready;
-                    self.refresh_live("get_state");
-                    self.retry_live_commands();
-                }
-            }
-            Pending::ClearStop => {
-                self.recover_queue(data);
-                if let Err(error) = self.request_live(json!({"type":"abort"}), Pending::Abort) {
-                    self.live_error(error);
-                }
-            }
-            Pending::ClearQueue => {
-                self.recover_queue(data);
-                self.notice =
-                    "PI returned cleared input. Restore it manually from Run & queue; newer input may remain queued.".into();
-            }
-            Pending::Abort => {
-                // Acknowledgement is not completion; agent_settled owns that transition.
-                self.refresh_live("get_state");
-                self.refresh_live("get_session_stats");
-            }
-            Pending::SetModel => {
-                self.live.invalidate_usage();
-                self.live.stats = None;
-                self.refresh_live("get_state");
-                self.refresh_live("get_available_thinking_levels");
-                self.refresh_live("get_session_stats");
-            }
-            Pending::SetThinking => self.refresh_live("get_state"),
-            Pending::Commands => match pi::commands::parse_catalog(data) {
-                Ok(commands) => {
-                    self.live.commands = commands;
-                    self.live.commands_error = None;
-                    self.live.commands_loaded = true;
-                }
-                Err(error) => {
-                    self.live.commands_error = Some(error.into());
-                    self.live.commands_loaded = true;
-                    self.notice = format!("{error} You can still type PI commands manually.");
-                }
-            },
-        }
-        if !self.live.committed
-            && self.live.phase != Phase::Error
-            && !self.live.pending.values().any(|p| {
-                matches!(
-                    p,
-                    Pending::Bootstrap(_)
-                        | Pending::Usage {
-                            bootstrap: true,
-                            ..
-                        }
-                )
+                    .position(|session| &session.id == owner)
             })
-        {
-            self.live.committed = true;
-            self.palette.remember(&self.sessions[self.active].id);
-            self.projects[self.sessions[self.active].project].last_session = self.active;
-            if self.live.phase == Phase::Starting {
-                self.live.phase = Phase::Ready;
-            }
-            self.notice = format!(
-                "PI connected · {} · {} models available. Ready for a real task.",
-                self.live.model,
-                self.live.models.len()
-            );
-            if !self.live.read_only && !self.live.commands_requested {
-                self.live.commands_requested = true;
-                if let Err(error) =
-                    self.request_live(json!({"type":"get_commands"}), Pending::Commands)
-                {
-                    self.live.commands_loaded = true;
-                    self.live.commands_error = Some(error.clone());
-                    self.notice = format!(
-                        "PI slash-command discovery failed; you can still type commands manually. {error}"
-                    );
-                }
-            }
+            .unwrap_or(self.active);
+        let mut reducer = Reducer {
+            live: &mut self.live,
+            session: &mut self.sessions[index],
+            images: &mut self.composer_images,
+            dirty: false,
+        };
+        reducer.consume_live(record, Instant::now());
+        let dirty = reducer.dirty;
+        if index == self.active {
+            self.notice = self.live.notice.clone();
+        }
+        if dirty {
+            self.workspace_changed();
         }
     }
     pub(super) fn choose_live_model(&mut self, provider: &str, model_id: &str) {
@@ -1283,27 +777,27 @@ impl HarnessApp {
         }
     }
     pub(super) fn live_connection_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if self.live.connected() {
+        if self.owned_runtime_count() > 0 {
             ui.label(
-                RichText::new("Disconnect PI to change launch options.")
+                RichText::new("Disconnect all PI connections to change launch defaults.")
                     .small()
                     .color(theme::muted(self.dark)),
             );
             ui.add_space(8.0);
         }
-        ui.add_enabled_ui(!self.live.connected(), |ui| {
+        ui.add_enabled_ui(self.owned_runtime_count() == 0, |ui| {
             ui.strong("PI executable");
             ui.add(egui::TextEdit::singleline(&mut self.pi_path).desired_width(f32::INFINITY));
             ui.label(RichText::new("Use auto to find PI on PATH, or enter an absolute pi.exe, pi.cmd or PI CLI JavaScript path.").small().color(theme::muted(self.dark)));
             ui.add_space(16.0);
             ui.separator();
             ui.strong("Tools & project resources");
-            ui.checkbox(&mut self.live.read_only, "Read-only test connection");
+            ui.checkbox(&mut self.launch_read_only, "Read-only test connection");
             ui.label(RichText::new("Allows read, grep, find and ls. Disables extensions, MCP, skills, templates and context files. Tool selection is not an OS sandbox.").small().color(theme::muted(self.dark)));
             ui.add_space(8.0);
-            ui.checkbox(&mut self.live.skip_project, "Skip untrusted project resources")
+            ui.checkbox(&mut self.launch_skip_project, "Skip untrusted project resources")
                 .on_hover_text("Starts PI with --no-approve.");
-            if !self.live.read_only {
+            if !self.launch_read_only {
                 ui.label(RichText::new("Installed PI tools and resources use your Windows account permissions. GUI templates are not applied.").small().color(theme::muted(self.dark)));
             }
         });
@@ -1378,6 +872,10 @@ impl HarnessApp {
         self.applied_config = open;
     }
     pub(super) fn live_run_details(&mut self, ui: &mut egui::Ui) {
+        self.runtime_activity(ui);
+        if self.live.dialog.is_some() && ui.button("Review PI request").clicked() {
+            self.live.dialog_deferred = false;
+        }
         ui.strong("Run status");
         ui.label(self.live.label());
         if let Some(pid) = self.live.pid {
@@ -1447,66 +945,121 @@ impl HarnessApp {
             ui.label(&self.live.error);
         }
     }
+    pub(super) fn reply_live_dialog(
+        &mut self,
+        owner: &str,
+        generation: u64,
+        id: &str,
+        mut value: Value,
+    ) {
+        self.live.expire_dialogs();
+        if self.workspace_closing()
+            || self.workspace_allow_close()
+            || self.live.owner.as_deref() != Some(owner)
+            || self.live.generation != generation
+            || !self
+                .live
+                .dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.request["id"] == id)
+        {
+            return;
+        }
+        value["type"] = json!("extension_ui_response");
+        value["id"] = json!(id);
+        let result = self
+            .live
+            .bridge
+            .as_ref()
+            .ok_or_else(|| "PI is disconnected.".to_owned())
+            .and_then(|bridge| bridge.reply(value));
+        match result {
+            Ok(()) => {
+                self.live.dialog = None;
+                self.live.advance_dialog();
+                self.notice = "PI request response queued. PI decides whether it arrived before its deadline.".into();
+            }
+            Err(error) => self.notice = error,
+        }
+    }
     pub(super) fn live_dialog(&mut self, ctx: &egui::Context) {
-        let Some(dialog) = self.live.dialog.clone() else {
+        if self.live.dialog_deferred {
+            return;
+        }
+        let Some(pending) = self.live.dialog.clone() else {
             return;
         };
+        let dialog = pending.request;
+        let owner = self.sessions[self.active].id.clone();
+        let generation = self.live.generation;
         let mut reply = None;
-        egui::Window::new("PI extension request")
-            .collapsible(false)
-            .resizable(true)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.heading(dialog["title"].as_str().unwrap_or("PI request"));
-                if let Some(message) = dialog["message"].as_str() {
-                    ui.label(message);
+        egui::Window::new(format!(
+            "PI request · {} / {}",
+            self.projects[self.project_id()].name,
+            self.sessions[self.active].title
+        ))
+        .id(egui::Id::new((
+            "pi-extension-dialog",
+            &owner,
+            generation,
+            dialog["id"].as_str(),
+        )))
+        .collapsible(false)
+        .resizable(true)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.heading(dialog["title"].as_str().unwrap_or("PI request"));
+            if let Some(message) = dialog["message"].as_str() {
+                ui.label(message);
+            }
+            match dialog["method"].as_str() {
+                Some("select") => {
+                    for option in dialog["options"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                    {
+                        if ui.button(option).clicked() {
+                            reply = Some(json!({"value":option}));
+                        }
+                    }
                 }
-                match dialog["method"].as_str() {
-                    Some("select") => {
-                        for option in dialog["options"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(Value::as_str)
-                        {
-                            if ui.button(option).clicked() {
-                                reply = Some(json!({"value":option}));
-                            }
+                Some("confirm") => {
+                    ui.horizontal(|ui| {
+                        if ui.button("Confirm").clicked() {
+                            reply = Some(json!({"confirmed":true}));
                         }
-                    }
-                    Some("confirm") => {
-                        ui.horizontal(|ui| {
-                            if ui.button("Confirm").clicked() {
-                                reply = Some(json!({"confirmed":true}));
-                            }
-                            if ui.button("Decline").clicked() {
-                                reply = Some(json!({"confirmed":false}));
-                            }
-                        });
-                    }
-                    _ => {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut self.live.dialog_text)
-                                .desired_width(400.0),
-                        );
-                        if ui.button("Submit").clicked() {
-                            reply = Some(json!({"value":self.live.dialog_text}));
+                        if ui.button("Decline").clicked() {
+                            reply = Some(json!({"confirmed":false}));
                         }
+                    });
+                }
+                _ => {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.live.dialog_text).desired_width(400.0),
+                    );
+                    if ui.button("Submit").clicked() {
+                        reply = Some(json!({"value":self.live.dialog_text}));
                     }
+                }
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Later").clicked() {
+                    self.live.dialog_deferred = true;
                 }
                 if ui.button("Cancel request").clicked() {
                     reply = Some(json!({"cancelled":true}));
                 }
             });
-        if let Some(mut value) = reply {
-            value["type"] = json!("extension_ui_response");
-            value["id"] = dialog["id"].clone();
-            if let Some(bridge) = &mut self.live.bridge
-                && let Err(error) = bridge.reply(value)
-            {
-                self.notice = error;
-            }
-            self.live.dialog = None;
+        });
+        if let Some(value) = reply {
+            self.reply_live_dialog(
+                &owner,
+                generation,
+                dialog["id"].as_str().unwrap_or_default(),
+                value,
+            );
         }
     }
 }
@@ -1517,6 +1070,9 @@ mod autocomplete_tests;
 #[cfg(test)]
 #[path = "live/image_tests.rs"]
 mod image_tests;
+#[cfg(test)]
+#[path = "live/ownership_tests.rs"]
+mod ownership_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1526,7 +1082,7 @@ mod tests {
         let mut app = HarnessApp::live(&ctx);
         app.pi_path = format!("{}/tests/fixtures/fake-pi.mjs", env!("CARGO_MANIFEST_DIR"));
         app.live.generation = 1;
-        app.live.binding = Some(0);
+        app.live.owner = Some(app.sessions[0].id.clone());
         app.live.phase = Phase::Starting;
         let launch = crate::pi::tests::fake_launch(case);
         app.live.bridge = Some(Bridge::start(1, move || Ok(launch), ctx));
@@ -1606,7 +1162,7 @@ mod tests {
         assert_eq!(app.sessions[0].messages[1].text, "Xin chào 😀 thật.");
         assert_eq!(app.sessions[0].tools.len(), 1);
         assert!(app.sessions[0].tools[0].finished && !app.sessions[0].tools[0].error);
-        assert!(app.running.is_none());
+        assert!(app.live.run_started.is_none());
     }
     #[test]
     fn tool_fixture_preserves_live_and_resumed_summaries_results_and_source_order() {
@@ -1677,7 +1233,7 @@ mod tests {
         let mut app = HarnessApp::live(&ctx);
         app.new_session();
         app.active = 0;
-        app.live.binding = Some(1);
+        app.live.owner = Some(app.sessions[1].id.clone());
         app.live.committed = false;
         app.consume_live(json!({"type":"agent_start"}));
         app.consume_live(json!({"type":"message_end","message":{"role":"assistant","content":"New result","stopReason":"error","errorMessage":"Synthetic failure"}}));
@@ -1773,7 +1329,8 @@ mod tests {
                         ui.allocate_ui(Vec2::new(ui.available_width(), 350.0), |ui| {
                             app.conversation(ui)
                         });
-                        let id = ui.make_persistent_id(("message-draft", app.active));
+                        let id =
+                            ui.make_persistent_id(("message-draft", &app.sessions[app.active].id));
                         ui.memory_mut(|memory| memory.request_focus(id));
                         app.composer(ui);
                     });
@@ -1812,7 +1369,7 @@ mod tests {
         assert_eq!(answer.matches("Delta ").count(), 512);
         assert!(answer.ends_with("AUTHORITATIVE BURST END"));
         assert!(app.live.pending.is_empty());
-        assert!(app.running.is_none());
+        assert!(app.live.run_started.is_none());
         assert!(app.transcripts.contains_key(&app.sessions[0].id));
     }
     #[test]
@@ -1861,7 +1418,7 @@ mod tests {
             a.live.pending.is_empty() && a.sessions[0].queue.is_empty()
         });
         assert_eq!(app.live.phase, Phase::Busy);
-        assert!(app.running.is_some());
+        assert!(app.live.run_started.is_some());
         assert_eq!(
             app.sessions[0].recovered,
             ["same 😀", "same 😀", "Later\r\n  exact"]
@@ -1886,7 +1443,7 @@ mod tests {
         for stop in [false, true] {
             let ctx = egui::Context::default();
             let mut app = HarnessApp::live(&ctx);
-            app.live.binding = Some(0);
+            app.live.owner = Some(app.sessions[0].id.clone());
             app.live.committed = true;
             app.live.phase = if stop { Phase::Stopping } else { Phase::Busy };
             app.sessions[0].queue = vec![crate::pi::QueuedInput::from("Still pending 😀")];
@@ -1908,13 +1465,12 @@ mod tests {
             assert_eq!(app.sessions[0].recovered, ["Older recovered text"]);
             assert_eq!(app.sessions[0].draft, "Keep newer draft");
             assert!(app.live.pending.is_empty());
-            if stop {
-                assert_eq!(app.live.error, "Fixture refused clear");
-                assert_eq!(app.live.phase, Phase::Error);
-            } else {
-                assert_eq!(app.notice, "Fixture refused clear");
-                assert_eq!(app.live.phase, Phase::Busy);
-            }
+            assert_eq!(app.notice, "Fixture refused clear");
+            assert_eq!(app.live.phase, Phase::Busy);
+            assert!(
+                app.live.error.is_empty(),
+                "A rejected clear must not abort or disconnect"
+            );
         }
     }
 
@@ -1924,7 +1480,7 @@ mod tests {
         let mut app = HarnessApp::live(&ctx);
         app.new_session();
         app.active = 0;
-        app.live.binding = Some(1);
+        app.live.owner = Some(app.sessions[1].id.clone());
         app.live.committed = false;
         app.live.phase = Phase::Busy;
         app.live
@@ -2066,7 +1622,7 @@ mod tests {
         pump(&mut app, |app| app.sessions[0].queue.len() == 2);
         app.stop_live();
         pump(&mut app, |app| app.live.ready());
-        assert!(app.running.is_none());
+        assert!(app.live.run_started.is_none());
         assert!(app.sessions[0].queue.is_empty());
         assert_eq!(
             app.sessions[0].recovered,
@@ -2085,7 +1641,7 @@ mod tests {
         assert!(app.sessions[0].messages.is_empty());
     }
     #[test]
-    fn session_selection_commits_after_new_generation_bootstrap() {
+    fn session_selection_is_immediate_and_keeps_the_previous_connection_owned() {
         let mut app = fake_app("normal");
         app.sessions[0].draft = "Keep old draft".into();
         app.sessions[0]
@@ -2093,42 +1649,41 @@ mod tests {
             .push("Keep recovered input".into());
         assert_eq!(
             app.live
-                .visible_stats(0)
+                .visible_stats(&app.sessions[0].id)
                 .and_then(super::super::context_meter::UsageStats::percent),
             Some(1.2)
         );
         app.new_session();
-        assert_eq!(app.active, 0);
-        assert_eq!(app.live.next_session, Some(1));
-        assert!(app.live.visible_stats(0).is_none());
-        assert!(app.live.visible_stats(1).is_none());
-        pump(&mut app, |app| app.active == 1 && app.live.ready());
-        assert_eq!(app.live.generation, 2);
-        assert!(app.live.visible_stats(0).is_none());
-        assert_eq!(
-            app.live
-                .visible_stats(1)
-                .and_then(super::super::context_meter::UsageStats::percent),
-            Some(1.2)
+        assert_eq!(app.active, 1);
+        assert!(
+            !app.live.connected(),
+            "Navigation never launches another process"
         );
+        assert!(app.live.visible_stats(&app.sessions[1].id).is_none());
+        assert!(app.runtime_for(&app.sessions[0].id).unwrap().ready());
+        app.select_session(0);
+        assert_eq!(app.live.generation, 1);
+        assert!(app.live.visible_stats(&app.sessions[0].id).is_some());
         assert_eq!(app.sessions[0].draft, "Keep old draft");
         assert_eq!(app.sessions[0].recovered, vec!["Keep recovered input"]);
         assert!(app.sessions[1].messages.is_empty() && app.sessions[1].recovered.is_empty());
     }
     #[test]
-    fn failed_target_connection_does_not_commit_selection() {
+    fn failed_target_connection_preserves_selection_and_leaves_the_other_owner_connected() {
         let mut app = fake_app("normal");
         app.pi_path = "D:/missing-pi-gui-fixture.exe".into();
         app.new_session();
         let ctx = egui::Context::default();
+        app.connect_live(&ctx);
         let deadline = Instant::now() + Duration::from_secs(8);
         while app.live.phase != Phase::Error {
             app.poll_live(&ctx);
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(app.active, 0);
-        assert!(app.live.visible_stats(0).is_none());
+        assert_eq!(app.active, 1);
+        assert!(app.runtime_for(&app.sessions[0].id).unwrap().ready());
+        assert!(app.live.visible_stats(&app.sessions[1].id).is_none());
         assert!(app.sessions[1].messages.is_empty());
     }
     #[test]
@@ -2138,7 +1693,7 @@ mod tests {
             let mut app = HarnessApp::live(&ctx);
             let id = app.sessions[0].id.clone();
             app.rename_session(&id, name).unwrap();
-            app.live.binding = Some(0);
+            app.live.owner = Some(app.sessions[0].id.clone());
             app.live.committed = true;
             app.live.phase = Phase::Ready;
             app.consume_live(json!({"type":"message_start","message":{"role":"user","content":"First user prompt"}}));
@@ -2146,7 +1701,7 @@ mod tests {
             assert!(app.sessions[0].title_locked);
         }
         let mut app = HarnessApp::live(&ctx);
-        app.live.binding = Some(0);
+        app.live.owner = Some(app.sessions[0].id.clone());
         app.live.committed = true;
         app.live.phase = Phase::Ready;
         app.consume_live(json!({"type":"message_start","message":{"role":"user","content":"Default auto title"}}));
@@ -2165,7 +1720,7 @@ mod tests {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
-        app.live.binding = Some(0);
+        app.live.owner = Some(app.sessions[0].id.clone());
         app.live.committed = true;
         app.live.phase = Phase::Ready;
         app.live
@@ -2226,11 +1781,11 @@ mod tests {
     fn abort_acknowledgement_and_late_fault_events_cannot_claim_completion() {
         let mut app = HarnessApp::live(&egui::Context::default());
         app.live.phase = Phase::Stopping;
-        app.running = Some((0, Instant::now()));
+        app.live.run_started = Some(Instant::now());
         app.live.pending.insert("abort".into(), Pending::Abort);
         app.consume_live(json!({"type":"response","id":"abort","success":true,"data":{}}));
         assert_eq!(app.live.phase, Phase::Stopping);
-        assert!(app.running.is_some());
+        assert!(app.live.run_started.is_some());
         app.live_error("Connection lost".into());
         app.consume_live(json!({"type":"agent_start"}));
         app.consume_live(json!({"type":"agent_settled"}));
@@ -2249,6 +1804,7 @@ mod tests {
                 text: "Same task".into(),
                 wire_text: "Same task".into(),
                 during_run: false,
+                revision: app.live.run_revision,
                 after_message: 1,
                 image_ids: vec![],
             },
@@ -2268,6 +1824,7 @@ mod tests {
                 text: "Review @[\"src/a.rs\"]".into(),
                 wire_text: "Review expanded file context".into(),
                 during_run: false,
+                revision: app.live.run_revision,
                 after_message: 0,
                 image_ids: vec![],
             },
@@ -2280,20 +1837,21 @@ mod tests {
     fn rejecting_followup_does_not_end_the_existing_run() {
         let mut app = HarnessApp::live(&egui::Context::default());
         app.live.phase = Phase::Busy;
-        app.running = Some((0, Instant::now()));
+        app.live.run_started = Some(Instant::now());
         app.live.pending.insert(
             "next".into(),
             Pending::Prompt {
                 text: "Next".into(),
                 wire_text: "Expanded Next".into(),
                 during_run: true,
+                revision: app.live.run_revision,
                 after_message: 0,
                 image_ids: vec![],
             },
         );
         app.consume_live(json!({"type":"response","id":"next","success":false,"error":"Rejected"}));
         assert_eq!(app.live.phase, Phase::Busy);
-        assert!(app.running.is_some());
+        assert!(app.live.run_started.is_some());
         assert_eq!(app.sessions[0].recovered, vec!["Next"]);
     }
     #[test]
@@ -2338,19 +1896,22 @@ mod tests {
     fn usage_refreshes_from_the_process_after_model_changes_without_inventing_missing_fields() {
         let mut app = fake_app("usage");
         assert_eq!(context_percent(&app), Some(95.0));
-        let known = app.live.visible_stats(0).unwrap().clone();
+        let known = app.live.visible_stats(&app.sessions[0].id).unwrap().clone();
         app.choose_live_model("fixture", "compacted");
         pump(&mut app, |app| app.live.ready());
         assert_eq!(app.live.model, "fixture/compacted");
         assert_eq!(context_percent(&app), None);
         let mut compacted = known;
         compacted.clear_estimate();
-        assert_eq!(app.live.visible_stats(0), Some(&compacted));
+        assert_eq!(
+            app.live.visible_stats(&app.sessions[0].id),
+            Some(&compacted)
+        );
         app.choose_live_model("fixture", "missing");
         pump(&mut app, |app| app.live.ready());
         assert_eq!(app.live.model, "fixture/missing");
         let missing = super::super::context_meter::UsageStats::parse(&json!({"tokens":{"input":100000,"output":40000,"cacheRead":650000,"cacheWrite":10000,"total":800000}})).unwrap();
-        assert_eq!(app.live.visible_stats(0), Some(&missing));
+        assert_eq!(app.live.visible_stats(&app.sessions[0].id), Some(&missing));
         app.choose_live_model("fixture", "offline");
         pump(&mut app, |app| app.live.ready());
         assert_eq!(context_percent(&app), Some(95.0));
@@ -2358,7 +1919,7 @@ mod tests {
     }
     fn usage_app() -> HarnessApp {
         let mut app = HarnessApp::live(&egui::Context::default());
-        app.live.binding = Some(0);
+        app.live.owner = Some(app.sessions[0].id.clone());
         app.live.committed = true;
         app.live.phase = Phase::Ready;
         app.load_live_data("get_session_stats", &json!({"tokens":{"total":800000},"cost":0.125,"contextUsage":{"tokens":50000,"contextWindow":200000,"percent":25}}));
@@ -2366,7 +1927,7 @@ mod tests {
     }
     fn context_percent(app: &HarnessApp) -> Option<f64> {
         app.live
-            .visible_stats(app.active)
+            .visible_stats(&app.sessions[app.active].id)
             .and_then(super::super::context_meter::UsageStats::percent)
     }
     #[test]
@@ -2374,11 +1935,11 @@ mod tests {
         let mut app = usage_app();
         assert_eq!(context_percent(&app), Some(25.0));
         app.live.committed = false;
-        assert!(app.live.visible_stats(0).is_none());
+        assert!(app.live.visible_stats(&app.sessions[0].id).is_none());
         app.live.committed = true;
-        app.live.binding = Some(1);
-        assert!(app.live.visible_stats(0).is_none());
-        app.live.binding = Some(0);
+        app.live.owner = Some("another-session".into());
+        assert!(app.live.visible_stats(&app.sessions[0].id).is_none());
+        app.live.owner = Some(app.sessions[0].id.clone());
         for phase in [
             Phase::Offline,
             Phase::Starting,
@@ -2386,7 +1947,10 @@ mod tests {
             Phase::Error,
         ] {
             app.live.phase = phase;
-            assert!(app.live.visible_stats(0).is_none(), "{phase:?}");
+            assert!(
+                app.live.visible_stats(&app.sessions[0].id).is_none(),
+                "{phase:?}"
+            );
         }
         for phase in [Phase::Ready, Phase::Busy, Phase::Stopping] {
             app.live.phase = phase;
@@ -2464,9 +2028,9 @@ mod tests {
         );
         app.live.pending.insert("model".into(), Pending::SetModel);
         app.consume_live(json!({"type":"response","id":"model","success":true,"data":{}}));
-        assert!(app.live.visible_stats(0).is_none());
+        assert!(app.live.visible_stats(&app.sessions[0].id).is_none());
         app.consume_live(json!({"type":"response","id":"old-stats","success":true,"data":{"contextUsage":{"tokens":50000,"contextWindow":200000,"percent":25}}}));
-        assert!(app.live.visible_stats(0).is_none());
+        assert!(app.live.visible_stats(&app.sessions[0].id).is_none());
         app.consume_live(json!({"type":"response","id":"old-failure","success":false,"error":"Obsolete estimate"}));
         assert_eq!(app.live.phase, Phase::Ready);
         app.live.pending.insert(
@@ -2496,7 +2060,7 @@ mod tests {
             .insert("state".into(), Pending::Bootstrap("get_state"));
         app.consume_live(json!({"type":"response","id":"state","success":true,"data":{"model":{"provider":"fixture","id":"offline"}}}));
         assert!(!app.live.committed);
-        assert!(app.live.visible_stats(0).is_none());
+        assert!(app.live.visible_stats(&app.sessions[0].id).is_none());
         app.consume_live(json!({"type":"response","id":"stats","success":true,"data":{"contextUsage":{"tokens":12,"contextWindow":1000,"percent":1.2}}}));
         assert!(app.live.ready());
         assert_eq!(context_percent(&app), Some(1.2));

@@ -98,11 +98,11 @@ impl HarnessApp {
         }
         match result.result {
             Ok(image) => {
-                if let Err(error) = self.add_composer_image(ctx, result.session_id, image) {
-                    self.notice = error;
+                if let Err(error) = self.add_composer_image(ctx, result.session_id.clone(), image) {
+                    self.set_session_notice(&result.session_id, error);
                 }
             }
-            Err(error) => self.notice = error,
+            Err(error) => self.set_session_notice(&result.session_id, error),
         }
     }
 
@@ -144,7 +144,7 @@ impl HarnessApp {
             egui::TextureOptions::LINEAR,
         );
         self.composer_images
-            .entry(session_id)
+            .entry(session_id.clone())
             .or_default()
             .push(ComposerImage {
                 id,
@@ -154,10 +154,15 @@ impl HarnessApp {
                 base64: std::sync::Arc::from(image.base64),
                 texture,
             });
-        self.autocomplete.close();
-        self.notice = format!(
-            "Image added to its session's draft ({} × {}).",
-            image.width, image.height
+        if self.sessions[self.active].id == session_id {
+            self.autocomplete.close();
+        }
+        self.set_session_notice(
+            &session_id,
+            format!(
+                "Image added to its session's draft ({} × {}).",
+                image.width, image.height
+            ),
         );
         Ok(())
     }

@@ -12,7 +12,7 @@ description = "Windows-first native control surface for the PI agent JSONL RPC"
 arboard = { version = "=3.7.0", default-features = false, features = ["image-data"] }
 eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["raw_value"] }
 serde = { version = "1.0", features = ["derive"] }
 
 [target.'cfg(windows)'.dependencies]

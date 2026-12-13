@@ -1,18 +1,24 @@
 # Bundled UI fonts
 
-PI GUI embeds **Be Vietnam Pro** from Google Fonts. The font's regular text, medium controls and semibold headings have independent actual font files/weights. UI appearance no longer depends on Segoe UI or another system-installed font. Existing egui fallback and monospace fonts remain available.
+PI GUI embeds **Source Sans 3** by Adobe. Regular text (400), Medium controls (500) and Semibold headings (600) use separate, unmodified TrueType files. Existing egui fallback and monospace fonts remain available; no system font installation or runtime download is required.
 
-Upstream pin: Google Fonts commit `c13390277dfb1fcc7415d84ef7ef9cfc1e52f8c1`, directory `ofl/bevietnampro`. Assets are unmodified and redistributed under the included **SIL Open Font License 1.1** in `OFL.txt`. The license is also embedded in the executable and available under Settings → App & runtime → Be Vietnam Pro · font license.
+Upstream: Adobe Source Sans, release **3.052R**, pinned to commit `ed1808970eb3c7301c9a523bee26473ba0bb62fa`, directory `TTF`. Assets are redistributed under the included **SIL Open Font License 1.1** in [OFL.txt](OFL.txt), including Adobe's copyright and reserved-name notice. The same license is embedded in the executable at **App settings → About → Source Sans 3 · font license**.
 
 | Asset | Weight | Bytes | SHA-256 |
 | --- | --- | ---: | --- |
-| `BeVietnamPro-Regular.ttf` | 400 | 132,948 | `cd1ef6e9d7db28ad5cdb88a65ccbe693870e60d340b791f349d248342b4fe4c3` |
-| `BeVietnamPro-Medium.ttf` | 500 | 135,980 | `b60832bfa0fcd015158112c64d7e3fdad3b0c6287d1823f85a3103636e845268` |
-| `BeVietnamPro-SemiBold.ttf` | 600 | 136,736 | `bd8e27eb02720b9d91e59e4f10a90878643219f25ce6a8d9a4f06a8a88d3bb71` |
+| `SourceSans3-Regular.ttf` | 400 | 431,196 | `4644c81b86ec9caaa76b634889968ed3c4f4f52f054855933acc7c2b21e53b0f` |
+| `SourceSans3-Medium.ttf` | 500 | 424,748 | `a7af35c1cab5dd0b29d742f86f2edfdf83fa7ec213643e765c5c51a2dc24edbc` |
+| `SourceSans3-Semibold.ttf` | 600 | 425,904 | `a3f4f8dcf343a8f24dc61951de93f3ba1558b15cd250ba24af8a40e957081b7d` |
 
-Run `node scripts/check-ui-fonts.mjs` to verify TrueType signatures, real weights, Vietnamese precomposed letters, decomposed combining marks, representative UI characters and the presence of the bundled license. The check requires Node but does not invoke PI or a provider.
+The three files total **1,281,848 bytes before linking/compression**. Source Sans 3 replaces Be Vietnam Pro. Font selection, comparison scope and verification are recorded in [TYPOGRAPHY.md](../../docs/TYPOGRAPHY.md).
+
+Run `node scripts/check-ui-fonts.mjs` to check TrueType signatures, PostScript identities, actual weights, 181 required Vietnamese/UI glyphs per face, and the bundled license. Coverage includes precomposed Vietnamese characters and combining tone/vowel marks. The check requires Node and does not invoke PI or a provider. Glyph coverage alone does not establish native shaping, IME or DPI acceptance.
+
+Official sources:
 
 ```text
-https://fonts.google.com/specimen/Be+Vietnam+Pro
-https://github.com/google/fonts/tree/c13390277dfb1fcc7415d84ef7ef9cfc1e52f8c1/ofl/bevietnampro
+https://github.com/adobe-fonts/source-sans
+https://github.com/adobe-fonts/source-sans/releases/tag/3.052R
+https://github.com/adobe-fonts/source-sans/tree/ed1808970eb3c7301c9a523bee26473ba0bb62fa/TTF
+https://github.com/adobe-fonts/source-sans/blob/ed1808970eb3c7301c9a523bee26473ba0bb62fa/LICENSE.md
 ```

@@ -349,6 +349,8 @@ mod tests {
             name: name.into(),
             description: String::new(),
             source: Source::Prompt,
+            scope: "User",
+            origin: None,
         }
     }
 
@@ -451,7 +453,7 @@ mod tests {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    id = ui.make_persistent_id(("message-draft", app.active));
+                    id = ui.make_persistent_id(("message-draft", &app.sessions[app.active].id));
                     if focus {
                         ui.memory_mut(|m| m.request_focus(id));
                     }

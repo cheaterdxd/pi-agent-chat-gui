@@ -13,6 +13,8 @@ fn asynchronous_paste_stays_with_original_session_and_discards_deleted_session()
     app.image_paste_pending = Some(first.clone());
     app.new_session();
     assert!(!app.active_image_paste_pending());
+    app.autocomplete.open = true;
+    app.notice = "B foreground notice".into();
     app.receive_image_paste(
         &ctx,
         ResultImage {
@@ -21,6 +23,11 @@ fn asynchronous_paste_stays_with_original_session_and_discards_deleted_session()
         },
     );
     assert!(app.image_paste_pending.is_none());
+    assert!(
+        app.autocomplete.open,
+        "background paste must not dismiss B's completion"
+    );
+    assert_eq!(app.notice, "B foreground notice");
     assert_eq!(app.composer_images[&first].len(), 1);
     assert!(
         !app.composer_images
@@ -120,7 +127,9 @@ fn image_shortcut_requires_current_composer_focus_without_overlays() {
     app.palette.open = true;
     assert!(!app.composer_image_shortcut_enabled(&ctx));
     app.palette.open = false;
-    app.live.dialog = Some(serde_json::json!({"method":"input"}));
+    app.live
+        .push_dialog(serde_json::json!({"method":"input", "id":"synthetic-dialog"}))
+        .unwrap();
     assert!(!app.composer_image_shortcut_enabled(&ctx));
     app.live.dialog = None;
     ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("other-text-field")));

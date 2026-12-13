@@ -56,11 +56,16 @@ input.on('line',line=>{
   } else respond({tokens:{total:12},cost:0,contextUsage:{tokens:12,contextWindow:1000,percent:1.2}});
   break;
  case 'get_commands':
+  if(mode==='commands-empty'){respond({commands:[]});break;}
+  if(mode==='extension-text') {
+   send({type:'extension_ui_request',method:'setStatus',statusKey:'index',statusText:'Ready to search'});
+   send({type:'extension_ui_request',method:'setWidget',widgetKey:'review',widgetLines:['Review pending','Two items']});
+  }
   if(mode==='commands-timeout')break;
   if(mode==='commands-malformed'){respond({commands:'invalid'});break;}
   if(mode==='commands-error'){send({id:request.id,type:'response',command:request.type,success:false,error:'Fixture command catalog unavailable'});break;}
   respond({commands:[
-   {name:'skill:fixture',description:'Synthetic skill entry',source:'skill',sourceInfo:{path:'fixture-only'}},
+   {name:'skill:fixture',description:'Synthetic skill entry',source:'skill',sourceInfo:{path:'fixture-only',scope:'project',origin:'package'}},
    {name:'prompt-fixture',description:'Synthetic prompt template',source:'prompt'},
    {name:'fixture-action',description:'Synthetic extension action',source:'extension'},
    {name:'skill:fixture',description:'Duplicate ignored by GUI',source:'skill'}
@@ -68,11 +73,18 @@ input.on('line',line=>{
  case 'prompt':
   if(mode==='reject'){send({id:request.id,type:'response',command:'prompt',success:false,error:'Fixture rejected input'});break;}
   if(mode==='crash'){process.stderr.write('Fixture diagnostic tail\n');process.exit(7);break;}
+  if(mode==='handled'){respond({disposition:'handled'});break;}
+  if(mode==='overflow'){process.stdout.write('x'.repeat(8*1024*1024+1));break;}
   const userContent=[{type:'text',text:request.message},...(Array.isArray(request.images)?request.images:[])];
   streaming=true;send({type:'agent_start'});
   send({type:'message_start',message:{role:'user',content:userContent}});
   send({type:'message_end',message:{role:'user',content:userContent}});
-  if(mode==='hold'){respond({disposition:'started'});break;}
+  if(mode==='hold'||mode==='clear-reject'||mode==='handled-run'){respond({disposition:mode==='handled-run'?'handled':'started'});break;}
+  if(mode==='dialogs') {
+   send({type:'extension_ui_request',method:'confirm',id:'same-dialog-id',title:'Synthetic owner request',message:request.message});
+   send({type:'extension_ui_request',method:'input',id:'second-dialog-id',title:'Synthetic queued request',prefill:'fixture prefill'});
+   respond({disposition:'started'});break;
+  }
   if(mode==='images') {
    const first=Array.isArray(request.images)?request.images[0]:undefined;
    const text=`Fixture received ${Array.isArray(request.images)?request.images.length:0} image(s); mime=${first?.mimeType??'none'}; data=${first?.data??'none'}`;
@@ -128,7 +140,10 @@ input.on('line',line=>{
   respond({disposition:'started'});break;
  case 'steer': steering.push(request.message);respond({});send({type:'queue_update',steering,followUp});break;
  case 'follow_up': followUp.push(request.message);respond({});send({type:'queue_update',steering,followUp});break;
- case 'clear_queue': {const data={steering,followUp};steering=[];followUp=[];respond(data);send({type:'queue_update',steering,followUp});break;}
+ case 'clear_queue': {
+  if(mode==='clear-reject'){send({id:request.id,type:'response',command:'clear_queue',success:false,error:'Fixture refused queue clear'});break;}
+  const data={steering,followUp};steering=[];followUp=[];respond(data);send({type:'queue_update',steering,followUp});break;
+ }
  case 'abort':
   if(steering.length||followUp.length){send({id:request.id,type:'response',command:'abort',success:false,error:'Queue must be cleared before abort'});break;}
   streaming=false;respond({});send({type:'agent_end'});send({type:'agent_settled',aborted:true});break;
@@ -140,7 +155,9 @@ input.on('line',line=>{
   if(mode==='usage') {modelId=request.modelId;thinkingLevel='off';}
   respond({provider:request.provider,id:request.modelId});break;
  case 'set_thinking_level': if(mode==='models')thinkingLevel=request.level;respond({});break;
- case 'extension_ui_response': break;
+ case 'extension_ui_response':
+  if(mode==='dialogs') send({type:'extension_ui_request',method:'notify',message:`Fixture dialog reply: ${request.id}=${JSON.stringify(request.confirmed??request.value??request.cancelled)}`});
+  break;
  default:send({id:request.id,type:'response',command:request.type,success:false,error:'Unknown fixture command'});
  }
 });

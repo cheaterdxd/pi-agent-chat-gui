@@ -94,7 +94,7 @@ fn oversize_image_prompt_preserves_draft_and_images_and_allows_a_manual_retry() 
     app.sessions[0].draft = draft.clone();
     app.submit_live();
     assert!(app.live.ready());
-    assert!(app.running.is_none());
+    assert!(app.live.run_started.is_none());
     assert!(app.sessions[0].draft == draft);
     assert!(app.sessions[0].recovered.is_empty());
     assert!(app.sessions[0].messages.is_empty());
@@ -159,7 +159,7 @@ fn preparing_image_blocks_submission_without_losing_draft() {
     app.submit_live();
     assert!(app.live.ready());
     assert_eq!(app.sessions[0].draft, "Wait for intended attachment");
-    assert!(app.running.is_none());
+    assert!(app.live.run_started.is_none());
     assert!(
         !app.live
             .pending
@@ -184,7 +184,7 @@ fn prompt_ack_clears_only_submitted_images_and_does_not_settle_run() {
     pump(&mut app, |app| {
         app.live.phase == live::Phase::Busy && app.live.pending.is_empty()
     });
-    assert!(app.running.is_some());
+    assert!(app.live.run_started.is_some());
     assert_eq!(app.composer_images[&session].len(), 1);
     assert_eq!(app.composer_images[&session][0].id, 2);
     app.sessions[0].draft = "Keep the next image".into();
@@ -216,5 +216,5 @@ fn transport_crash_preserves_unsent_images_without_replaying() {
         payload
     );
     assert_eq!(app.sessions[0].recovered, ["Synthetic crash image"]);
-    assert!(app.running.is_none());
+    assert!(app.live.run_started.is_none());
 }

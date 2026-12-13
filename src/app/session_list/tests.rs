@@ -32,19 +32,20 @@ fn pin_archive_and_search_resolve_stable_ids_after_reorder_without_mutating_pi_d
 }
 
 #[test]
-fn organization_during_run_does_not_switch_sessions_or_claim_parallel_agents() {
+fn organization_and_navigation_keep_archived_running_sessions_reachable() {
     let ctx = egui::Context::default();
     let mut app = HarnessApp::live(&ctx);
     app.new_session();
     let active = app.active;
-    app.running = Some((active, Instant::now()));
+    app.live.run_started = Some(Instant::now());
+    app.live.phase = live::Phase::Busy;
     let id = app.sessions[active].id.clone();
     app.session_metadata(&id, Metadata::Archive);
     app.session_metadata(&id, Metadata::Pin);
     app.select_session(0);
     app.new_session();
-    assert_eq!(app.active, active);
-    assert_eq!(app.sessions.len(), 2);
+    assert_eq!(app.active, 2);
+    assert_eq!(app.sessions.len(), 3);
     assert!(app.session_status(active).contains("Running"));
     assert!(!app.session_status(0).contains("Running"));
     assert!(app.sessions[active].archived && app.sessions[active].pinned);

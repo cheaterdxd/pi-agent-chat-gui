@@ -115,9 +115,9 @@ fn management_rejects_active_runs_connection_transitions_read_only_storage_and_s
     assert!(app.delete_session(&session).is_err());
     assert!(app.delete_project(&target).is_err());
     app.running = None;
-    app.live.next_session = Some(0);
+    app.live.phase = live::Phase::Starting;
     assert!(app.delete_session(&session).is_err());
-    app.live.next_session = None;
+    app.live.phase = live::Phase::Offline;
     // The bridge's launch closure fails locally, so no child process or PI is started.
     app.live.bridge = Some(crate::pi::Bridge::start(
         1,

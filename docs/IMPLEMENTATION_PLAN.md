@@ -228,16 +228,18 @@ Nghiệm thu: đóng/mở GUI vẫn tiếp tục đúng phiên và cwd; chuyển
 
 ### M4 — Cấu hình harness và hệ sinh thái PI
 
-Mục tiêu: điều khiển cấu hình agent và các tài nguyên đang dùng từ GUI.
+Kế hoạch bổ sung về Resource Center, command palette, extension UI, attention inbox, tương thích và M4a/M4b: [PI_ECOSYSTEM_PLAN.md](PI_ECOSYSTEM_PLAN.md). **M4a đang triển khai.** Resource Center có scope/origin và status/widget văn bản theo phiên. Run & queue hiển thị dialog đang chờ và lịch sử hoạt động chưa đọc. Probe metadata PI 1.10.0 qua. Native review và kiểm kê đầy đủ còn mở. M4b đã bắt đầu với thêm, gỡ và hoàn tác khai báo thư mục package cục bộ ở phạm vi User hoặc Project.
 
-- [ ] Command palette từ `get_commands`, có phân biệt skills, prompts và extension commands.
-- [ ] Hiển thị tools/resources/config có hiệu lực theo khả năng quan sát được của bản PI; giữ trạng thái chưa biết nếu executable không cung cấp dữ liệu tương ứng.
-- [ ] Cho chọn bộ model/tools/resources theo tác vụ; thay đổi cần restart phải được thể hiện rõ và chỉ áp dụng khi đã xử lý session đang chạy.
+Mục tiêu: điều khiển cấu hình agent và các tài nguyên đang dùng từ GUI; mọi trạng thái không được xác nhận bởi PI phải giữ là chưa biết.
+
+- [x] **M4a lát cắt đầu:** command palette tìm `get_commands` cho runtime đúng session/generation khi idle, committed và không read-only; chọn lệnh chỉ điền composer trống, không gửi tự động. Resource Center chỉ đọc hiển thị PI command catalog, models/thinking levels và trạng thái Unknown/Disabled cho dữ liệu PI chưa cung cấp. Fake-PI/headless regressions bổ sung; native/provider/PI-resource acceptance chưa làm. Phạm vi và giới hạn: [PI_ECOSYSTEM_PLAN.md](PI_ECOSYSTEM_PLAN.md), [COMMAND_PALETTE.md](COMMAND_PALETTE.md).
+- [ ] Hoàn thiện capability inventory theo PI version, bao gồm trạng thái installed/loaded/active/connected chỉ khi có bằng chứng từ API.
+- [ ] Extension UI và attention inbox theo đúng owner/session/generation, kể cả status/widget, cancel, timeout, stale reply và không chiếm focus.
 - [ ] Skills/packages/MCP: danh sách, nguồn cá nhân/dự án, trạng thái, bật/tắt và cài/gỡ qua CLI/config adapter đã kiểm chứng.
 - [ ] Thao tác cấu hình đọc lại trước ghi và phát hiện xung đột, giữ trường không liên quan, ghi/thay file an toàn với backup và lỗi có thể phục hồi; không chỉnh trực tiếp credential store nếu có luồng PI phù hợp.
 - [x] F03 GUI schema version 1 có validation/limits, worker/lock/atomic replace/backup và xử lý write failure; version không hỗ trợ giữ nguyên và disable saving, chưa có migration giữa versions.
 - [ ] Migration khi có schema mới; log/spool retention/quota và thao tác xóa dữ liệu rõ ràng; native disk-full/power-loss matrix.
-- [ ] Bàn giao M4a khám phá/gọi tài nguyên trước, M4b cài/gỡ/sửa cấu hình sau.
+- [ ] Bàn giao M4a khám phá/gọi tài nguyên trước, cài/gỡ/sửa cấu hình sau; xem [kế hoạch hệ sinh thái PI bổ sung](PI_ECOSYSTEM_PLAN.md) để biết mốc và tiêu chí nghiệm thu.
 - [ ] Đăng nhập provider/MCP dùng luồng PI thực tế hỗ trợ. Nếu cần TTY, dùng cửa sổ CLI ngoài theo thao tác người dùng; không giả lập endpoint login hoặc nhúng terminal.
 - [ ] Hoàn thiện notify/status/widget/title và yêu cầu thay nội dung composer của extension; công khai các API TUI không được hỗ trợ.
 - [ ] Đính kèm ảnh và file: ảnh theo RPC, file theo cơ chế context rõ ràng; hiển thị cách nội dung được đưa vào prompt, giới hạn dung lượng và lỗi đọc/encoding.

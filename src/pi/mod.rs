@@ -1,6 +1,8 @@
 //! JSONL bridge to a user-owned PI installation. No model API or credential storage here.
+mod budget;
 pub mod launcher;
 mod transport;
+pub(crate) use budget::TransportBudget;
 pub use transport::{Bridge, Event};
 
 /// Maximum serialized UTF-8 JSONL record size, including its terminating LF.
@@ -38,6 +40,7 @@ pub fn content_text(value: &Value) -> String {
 }
 
 pub(crate) mod commands;
+pub(crate) mod packages;
 mod queue;
 mod tools;
 pub use queue::{QueueLane, QueuedInput, queue_snapshot};

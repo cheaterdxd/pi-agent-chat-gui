@@ -4,9 +4,56 @@ use super::{
 };
 
 #[test]
+fn refresh_stays_with_background_owner_after_navigation() {
+    let mut app = fake_app("extension-text");
+    let owner = app.sessions[0].id.clone();
+    app.live.read_only = false;
+    app.retry_live_commands();
+    assert!(!app.live.commands_loaded);
+    app.new_session();
+    assert_eq!(app.active, 1);
+    app.sessions[1].draft = "foreground".into();
+    pump(&mut app, |app| {
+        app.runtime_for(&owner).unwrap().commands_loaded
+    });
+    assert!(app.live.commands.is_empty());
+    assert!(app.live.extension_text.statuses.is_empty());
+    assert!(app.live.extension_text.widgets.is_empty());
+    assert_eq!(app.sessions[1].draft, "foreground");
+    app.select_session(0);
+    assert_eq!(app.live.commands.len(), 3);
+    assert_eq!(app.live.extension_text.statuses["index"], "Ready to search");
+    app.disconnect_live();
+}
+
+#[test]
+fn extension_updates_preserve_input_and_clear_on_disconnect() {
+    let mut app = fake_app("extension-text");
+    app.sessions[0].draft = "unchanged".into();
+    app.live.read_only = true;
+    app.consume_live(json!({"type":"extension_ui_request","method":"setStatus","statusKey":"ignored","statusText":"hidden"}));
+    assert!(app.live.extension_text.statuses.is_empty());
+    app.live.read_only = false;
+    app.retry_live_commands();
+    pump(&mut app, |app| app.live.commands_loaded);
+    assert_eq!(app.live.extension_text.statuses["index"], "Ready to search");
+    assert_eq!(
+        app.live.extension_text.widgets["review"],
+        "Review pending\nTwo items"
+    );
+    assert_eq!(app.live.commands[0].scope, "Project");
+    assert_eq!(app.sessions[0].draft, "unchanged");
+    assert!(!app.live.has_pending_dialog());
+    app.disconnect_live();
+    assert!(app.live.extension_text.statuses.is_empty());
+    assert!(app.live.extension_text.widgets.is_empty());
+}
+
+#[test]
 fn optional_catalog_failure_malformed_and_late_responses_preserve_ready_draft() {
     for case in [
         "normal",
+        "commands-empty",
         "commands-error",
         "commands-malformed",
         "commands-timeout",
@@ -30,6 +77,9 @@ fn optional_catalog_failure_malformed_and_late_responses_preserve_ready_draft() 
         assert_eq!(app.sessions[0].draft, "Manual /command stays intact");
         if case == "normal" {
             assert_eq!(app.live.commands.len(), 3);
+            assert!(app.live.commands_error.is_none());
+        } else if case == "commands-empty" {
+            assert!(app.live.commands.is_empty());
             assert!(app.live.commands_error.is_none());
         } else {
             assert!(app.live.commands_error.is_some());
@@ -135,7 +185,7 @@ fn file_context_larger_than_one_mib_reaches_pi_without_closing_the_connection() 
     assert!(wire.len() > 1024 * 1024);
     assert!(wire.contains(&contents));
     assert!(app.sessions[0].draft.is_empty());
-    assert!(app.running.is_some());
+    assert!(app.live.run_started.is_some());
 }
 
 #[test]

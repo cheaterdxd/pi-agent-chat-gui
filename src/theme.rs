@@ -80,7 +80,7 @@ pub fn control_border(dark: bool) -> Color32 {
 }
 
 pub fn semibold() -> FontFamily {
-    FontFamily::Name("Be Vietnam Pro SemiBold".into())
+    FontFamily::Name("Source Sans 3 Semibold".into())
 }
 
 pub fn title(text: impl Into<String>) -> egui::RichText {
@@ -191,7 +191,7 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
         .insert(TextStyle::Body, FontId::proportional(15.0));
     style.text_styles.insert(
         TextStyle::Button,
-        FontId::new(13.0, FontFamily::Name("Be Vietnam Pro Medium".into())),
+        FontId::new(13.0, FontFamily::Name("Source Sans 3 Medium".into())),
     );
     style
         .text_styles
@@ -212,16 +212,16 @@ pub fn load_font(ctx: &egui::Context) {
     let fallback = fonts.families[&FontFamily::Proportional].clone();
     for (name, bytes) in [
         (
-            "Be Vietnam Pro Regular",
-            include_bytes!("../assets/fonts/BeVietnamPro-Regular.ttf").as_slice(),
+            "Source Sans 3 Regular",
+            include_bytes!("../assets/fonts/SourceSans3-Regular.ttf").as_slice(),
         ),
         (
-            "Be Vietnam Pro Medium",
-            include_bytes!("../assets/fonts/BeVietnamPro-Medium.ttf").as_slice(),
+            "Source Sans 3 Medium",
+            include_bytes!("../assets/fonts/SourceSans3-Medium.ttf").as_slice(),
         ),
         (
-            "Be Vietnam Pro SemiBold",
-            include_bytes!("../assets/fonts/BeVietnamPro-SemiBold.ttf").as_slice(),
+            "Source Sans 3 Semibold",
+            include_bytes!("../assets/fonts/SourceSans3-Semibold.ttf").as_slice(),
         ),
     ] {
         fonts
@@ -235,7 +235,7 @@ pub fn load_font(ctx: &egui::Context) {
         .families
         .entry(FontFamily::Proportional)
         .or_default()
-        .insert(0, "Be Vietnam Pro Regular".into());
+        .insert(0, "Source Sans 3 Regular".into());
     ctx.set_fonts(fonts);
 }
 

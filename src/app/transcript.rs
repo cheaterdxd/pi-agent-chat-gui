@@ -404,7 +404,7 @@ impl HarnessApp {
         }
         cache.finish();
         self.tool_timeline_rows(ui, origin, &mut rows);
-        if self.running.is_some() {
+        if self.viewed_running() {
             let top = ui.next_widget_position().y - origin;
             ui.label(
                 RichText::new(if self.preview {

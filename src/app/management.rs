@@ -47,10 +47,9 @@ impl HarnessApp {
             Some(
                 "GUI storage is read-only. Preserve your drafts and resolve Local data before managing sessions.",
             )
-        } else if self.running.is_some() {
-            Some("Stop the active run before managing projects or sessions.")
-        } else if self.live.connected()
-            || self.live.next_session.is_some()
+        } else if self.running.is_some() || self.any_live_run() {
+            Some("Stop all runs before managing projects or sessions.")
+        } else if self.owned_runtime_count() > 0
             || !matches!(self.live.phase, live::Phase::Offline | live::Phase::Error)
         {
             Some("Disconnect PI and wait for it to close before managing projects or sessions.")
@@ -157,6 +156,7 @@ impl HarnessApp {
     ) {
         // Structural edits require a fully disconnected process: no index held by PI can survive.
         self.live.release_offline_binding();
+        self.runtimes.by_session.clear();
         for index in 0..self.projects.len() {
             if !self.sessions.iter().any(|session| session.project == index) {
                 let project = &self.projects[index];

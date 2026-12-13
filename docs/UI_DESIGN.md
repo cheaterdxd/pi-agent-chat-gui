@@ -2,7 +2,7 @@
 
 ## Intent
 
-A desktop client for PI with a clear place to choose a project, open a conversation, send a task and observe the result. The panel map below is shared by live alpha 0.3.0 and the retained `--demo` preview. Screenshots/diagram from the 0.2 clarity pass are historical examples. The current chat-first layout and bundled Vietnamese typography are specified and checked in [CHAT_UI_REWORK.md](CHAT_UI_REWORK.md).
+A desktop client for PI with a clear place to choose a project, open a conversation, send a task and observe the result. The panel map below is shared by live alpha 0.3.0 and the retained `--demo` preview. Screenshots/diagram from the 0.2 clarity pass are historical examples. The chat-first layout is specified in [CHAT_UI_REWORK.md](CHAT_UI_REWORK.md); current Source Sans 3 typography and verification limits are recorded in [TYPOGRAPHY.md](TYPOGRAPHY.md).
 
 **PI GUI is the application name.** A fresh live workspace creates a project from the working directory; later launches restore saved GUI projects/session references and drafts with PI disconnected. In `--demo`, `pi_in_gui` and `Example project` are illustrative project groups, not subsystems. The old project names “PI Harness” and “Intel workspace” are no longer shown.
 
@@ -16,7 +16,7 @@ PI connection owns executable/trust/test-mode choices; Appearance owns display p
 
 - Keep the existing restrained palette: canvas `#F6F8FB`, navigation `#EDF1F7`, paper `#FFFFFF`, ink `#202B3D`, muted `#56647A`, accent `#435BC0`.
 - Dark foreground variants: accent `#9CB2FF`, green `#6ED2A8`, amber `#EBBB6F`. Use these for semantic text, while retaining the base accent for solid primary buttons.
-- Embed Be Vietnam Pro Regular/Medium/SemiBold with the SIL OFL license. Body 14 pt, Medium buttons 13 pt, SemiBold titles 20 pt, supporting text 11–12 pt; retain egui fallback and monospace. Actual assets/weights/Vietnamese glyphs are checked by `scripts/check-ui-fonts.mjs`.
+- Embed Source Sans 3 Regular/Medium/Semibold with the SIL OFL license. Body 15 pt, Medium buttons 13 pt, Semibold titles 20 pt, supporting text 11–12 pt; retain egui fallback and monospace. Actual assets/weights/Vietnamese glyphs are checked by `scripts/check-ui-fonts.mjs`; source and hashes are in [the font README](../assets/fonts/README.md).
 - Buttons, dropdowns and Thinking controls share `theme::CONTROL_RADIUS` (**8 pt**) across normal, hover, pressed, open, selected and disabled states. Custom row/focus painting follows that token. Set the shared radius explicitly in the button helper because egui otherwise draws selected buttons with zero-radius corners; Thinking uses the same toggle helper. The composer model trigger and Send are both **32 pt** high.
 - Button fills and boundaries remain distinct from the canvas in both themes. Use white text on solid accent/selected buttons; let selectable controls use the selection foreground instead of a global text-color override.
 - Use headings for stable regions, explicit labels for changing values and brief explanations for purpose. A session title must not be mistaken for the app or project name.
@@ -106,6 +106,7 @@ App settings
 ├── PI & agent
 │   ├── PI connection: executable, tools/resources, connection status
 │   ├── Model providers: available models grouped by provider
+│   ├── Resources: Local packages, runtime commands, sources and extension updates
 │   └── Agent profiles: reusable behavior templates in demo
 ├── Workspace
 │   └── Projects: working folder and grouped sessions
@@ -152,7 +153,7 @@ The style and product scope remain native and conversation-focused. No editor, f
 
 ## Evidence
 
-Current font/layout evidence and limitations are recorded in [CHAT_UI_REWORK.md](CHAT_UI_REWORK.md). The following captures belong to the historical clarity pass:
+Current font evidence and limitations are recorded in [TYPOGRAPHY.md](TYPOGRAPHY.md). The older chat-layout evidence in [CHAT_UI_REWORK.md](CHAT_UI_REWORK.md) uses Be Vietnam Pro. The following captures belong to the historical clarity pass:
 
 - `screenshots/layout-clarity-wide.png`: main layout, light.
 - `screenshots/layout-clarity-dark.png`: main layout, dark.

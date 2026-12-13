@@ -123,8 +123,9 @@ Contributions should preserve the ownership, queue-recovery, and persistence bou
 - [Tool timeline](docs/TOOL_TIMELINE.md)
 - [Context meter](docs/CONTEXT_METER.md)
 - [Single-instance behavior](docs/SINGLE_INSTANCE.md)
+- [UI typography: Source Sans 3](docs/TYPOGRAPHY.md)
 - [Font source and SIL Open Font License](assets/fonts/README.md)
 
 ## License
 
-The PI Agent Chat GUI source code is available under the [Apache License 2.0](LICENSE). The bundled Be Vietnam Pro fonts are third-party assets distributed separately under the [SIL Open Font License 1.1](assets/fonts/OFL.txt).
+The PI Agent Chat GUI source code is available under the [Apache License 2.0](LICENSE). The bundled Source Sans 3 fonts are third-party assets distributed separately under the [SIL Open Font License 1.1](assets/fonts/OFL.txt).

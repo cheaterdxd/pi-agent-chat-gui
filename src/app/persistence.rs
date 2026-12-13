@@ -92,8 +92,8 @@ impl HarnessApp {
             dark: self.dark,
             sidebar_open: self.navigation_open,
             pi_path: self.pi_path.clone(),
-            read_only: self.live.read_only,
-            skip_project: self.live.skip_project,
+            read_only: self.launch_read_only,
+            skip_project: self.launch_skip_project,
         }
     }
     fn workspace_snapshot(&self) -> Snapshot {
@@ -138,7 +138,7 @@ impl HarnessApp {
         ctx: &egui::Context,
     ) -> Result<(), String> {
         snapshot.validate()?;
-        if self.preview || self.live.connected() || self.running.is_some() {
+        if self.preview || self.owned_runtime_count() > 0 || self.running.is_some() {
             return Err(
                 "Workspace restore is only allowed before a live connection starts.".into(),
             );
@@ -206,8 +206,14 @@ impl HarnessApp {
         self.dark = snapshot.settings.dark;
         self.navigation_open = snapshot.settings.sidebar_open;
         self.pi_path = snapshot.settings.pi_path.clone();
-        self.live.read_only = snapshot.settings.read_only;
-        self.live.skip_project = snapshot.settings.skip_project;
+        self.launch_read_only = snapshot.settings.read_only;
+        self.launch_skip_project = snapshot.settings.skip_project;
+        self.live = live::Live::for_session(
+            self.sessions[self.active].id.clone(),
+            self.launch_read_only,
+            self.launch_skip_project,
+        );
+        self.runtimes.by_session.clear();
         self.mode = SendMode::Message;
         self.inspector = false;
         let project = self.project_id();
@@ -341,18 +347,36 @@ impl HarnessApp {
         self.persistence.as_ref().is_some_and(|s| s.loading)
     }
     pub(super) fn workspace_allow_close(&self) -> bool {
-        self.persistence.as_ref().is_some_and(|s| s.allow_close)
+        self.runtimes.shutdown.allow_close
+            || self.persistence.as_ref().is_some_and(|s| s.allow_close)
     }
     pub(super) fn workspace_closing(&self) -> bool {
-        self.persistence.as_ref().is_some_and(|s| s.closing)
+        self.persistence
+            .as_ref()
+            .map_or(self.runtimes.shutdown.requested, |s| s.closing)
     }
     pub(super) fn begin_workspace_close(&mut self, ctx: &egui::Context) {
-        if let Some(storage) = &mut self.persistence {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            if !storage.closing {
+        if self.preview {
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        if !self.workspace_closing() {
+            self.runtimes.shutdown = runtime::Shutdown {
+                requested: true,
+                consent: !self.needs_stop_before_close(),
+                ..runtime::Shutdown::default()
+            };
+            if let Some(storage) = &mut self.persistence {
                 storage.closing = true;
-                self.workspace_changed();
+            }
+            self.cancel_attachment_send();
+            self.image_paste_pending = None;
+            self.autocomplete.close();
+            self.workspace_changed();
+            if self.owned_runtime_count() == 0 && !self.workspace_loading() {
                 self.flush_workspace(true);
+                self.runtimes.shutdown.final_revision =
+                    self.persistence.as_ref().map(|storage| storage.revision);
             }
         }
     }
@@ -364,18 +388,52 @@ impl HarnessApp {
         });
     }
     pub(super) fn workspace_close_screen(&mut self, ctx: &egui::Context) {
-        let saved = self.persistence.as_ref().is_some_and(Persistence::saved);
+        let consent = self.runtimes.shutdown.consent;
+        let failures = if consent {
+            self.advance_owned_shutdown(false)
+        } else {
+            Vec::new()
+        };
+        let drained = self.owned_runtime_count() == 0 && !self.workspace_loading();
+        if drained && self.runtimes.shutdown.final_revision.is_none() {
+            self.flush_workspace(true);
+            self.runtimes.shutdown.final_revision =
+                self.persistence.as_ref().map(|storage| storage.revision);
+        }
+        let saved = drained
+            && self.persistence.as_ref().is_none_or(|storage| {
+                storage.saved() && Some(storage.revision) == self.runtimes.shutdown.final_revision
+            });
         if saved {
-            self.persistence.as_mut().unwrap().allow_close = true;
+            self.runtimes.shutdown.allow_close = true;
+            if let Some(storage) = &mut self.persistence {
+                storage.allow_close = true;
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
         let mut retry = false;
         let mut discard = false;
         let mut cancel = false;
+        let mut stop = false;
+        let mut force = false;
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("Saving GUI workspace before closing");
-            if let Some(storage) = &self.persistence {
+            ui.heading(if drained { "Saving GUI workspace before closing" } else { "Closing owned PI connections" });
+            if !drained {
+                if !consent {
+                    ui.label("Some sessions are running or waiting for a request. Closing stops every owned connection. Accepted tasks will never be replayed.");
+                    stop = ui.button("Stop runs and close").clicked();
+                } else {
+                    ui.spinner();
+                    ui.label("Clearing queues, waiting for settlement, then closing and draining every owned PI process…");
+                }
+                for error in &failures { ui.colored_label(theme::foreground(theme::AMBER, self.dark), error); }
+                if !failures.is_empty() {
+                    ui.label("Disconnecting may interrupt unfinished work. Queue recovery is limited to text PI actually returned.");
+                    force = ui.button("Disconnect remaining PI processes and close").clicked();
+                }
+            }
+            if drained && let Some(storage) = &self.persistence {
                 if let Some((_, error)) = &storage.error {
                     ui.colored_label(theme::foreground(theme::AMBER, self.dark), error);
                     if !storage.read_only {
@@ -388,19 +446,34 @@ impl HarnessApp {
             }
             ui.horizontal_wrapped(|ui| {
                 cancel = ui.button("Keep app open").clicked();
-                discard = ui.button("Close without waiting for save").clicked();
+                discard = ui.add_enabled(drained, egui::Button::new("Close without waiting for save")).clicked();
             });
         });
+        if stop {
+            self.runtimes.shutdown.consent = true;
+        }
+        if force {
+            self.advance_owned_shutdown(true);
+        }
         if retry {
             self.flush_workspace(true);
+            self.runtimes.shutdown.final_revision =
+                self.persistence.as_ref().map(|storage| storage.revision);
         }
         if cancel {
-            self.persistence.as_mut().unwrap().closing = false;
+            if let Some(storage) = &mut self.persistence {
+                storage.closing = false;
+            }
+            self.keep_open_after_shutdown();
         }
-        if discard {
-            self.persistence.as_mut().unwrap().allow_close = true;
+        if discard && drained {
+            if let Some(storage) = &mut self.persistence {
+                storage.allow_close = true;
+            }
+            self.runtimes.shutdown.allow_close = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        ctx.request_repaint_after(Duration::from_millis(20));
         // A close request can arrive during startup; snapshot the restored state,
         // never the temporary default workspace shown while loading.
         self.tick_workspace(ctx);

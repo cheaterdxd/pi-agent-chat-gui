@@ -18,6 +18,165 @@ fn app() -> (egui::Context, HarnessApp) {
     (ctx, app)
 }
 
+fn live_app(case: &str) -> (egui::Context, HarnessApp) {
+    let ctx = egui::Context::default();
+    theme::load_font(&ctx);
+    let mut app = HarnessApp::new(&ctx);
+    app.preview = false;
+    app.live.generation = 1;
+    app.live.owner = Some(app.sessions[app.active].id.clone());
+    app.live.phase = live::Phase::Starting;
+    let launch = crate::pi::tests::fake_launch(case);
+    app.live.bridge = Some(crate::pi::Bridge::start(1, move || Ok(launch), ctx.clone()));
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !app.live.commands_loaded {
+        app.poll_live(&ctx);
+        assert_ne!(app.live.phase, live::Phase::Error, "{}", app.live.error);
+        assert!(
+            Instant::now() < deadline,
+            "fake PI did not return its command catalog"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(app.live.is_committed());
+    assert!(app.live.ready());
+    (ctx, app)
+}
+
+#[test]
+fn live_pi_commands_are_owner_and_generation_scoped_and_only_fill_an_empty_composer() {
+    let (ctx, mut app) = live_app("normal");
+    let owner = app.sessions[app.active].id.clone();
+    let generation = app.live.generation;
+    let actions = app.palette_commands();
+    let commands = actions
+        .iter()
+        .filter(|item| matches!(item.action, Action::PiCommand { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(commands.len(), 3);
+    assert!(
+        commands
+            .iter()
+            .any(|item| { item.title == "/fixture-action" && item.group == "PI commands" })
+    );
+    assert!(commands.iter().any(|item| item.title == "/skill:fixture"));
+    app.palette.query = "extension".into();
+    assert!(app.palette_commands().iter().any(|item| {
+        item.title == "/fixture-action" && matches!(item.action, Action::PiCommand { .. })
+    }));
+    app.palette.query.clear();
+
+    let extension_action = commands
+        .iter()
+        .find(|item| item.title == "/fixture-action")
+        .unwrap()
+        .action
+        .clone();
+    app.run_palette_action(extension_action.clone());
+    assert_eq!(app.sessions[app.active].draft, "/fixture-action ");
+    assert_eq!(app.live.phase, live::Phase::Ready);
+    assert!(app.sessions[app.active].messages.is_empty());
+    let _ = painted_text(&ctx, &mut app, SIZE, vec![]);
+    let input_id = app.composer_input.as_ref().unwrap().1;
+    assert!(ctx.memory(|memory| memory.has_focus(input_id)));
+    assert_eq!(
+        egui::text_edit::TextEditState::load(&ctx, input_id)
+            .unwrap()
+            .cursor
+            .char_range()
+            .unwrap()
+            .primary
+            .index,
+        "/fixture-action ".chars().count()
+    );
+    assert!(app.notice.contains("selection does not execute"));
+
+    app.sessions[app.active].draft = "Keep this draft 😀".into();
+    app.run_palette_action(extension_action);
+    assert_eq!(app.sessions[app.active].draft, "Keep this draft 😀");
+    assert!(app.notice.contains("preserved"));
+
+    app.sessions[app.active].draft.clear();
+    app.run_palette_action(Action::PiCommand {
+        name: "fixture-action".into(),
+        owner: owner.clone(),
+        generation: generation + 1,
+    });
+    assert!(app.sessions[app.active].draft.is_empty());
+    assert!(app.notice.contains("catalog or connection changed"));
+
+    app.live.dialog_deferred = true;
+    app.run_palette_action(Action::PiCommand {
+        name: "fixture-action".into(),
+        owner: owner.clone(),
+        generation,
+    });
+    assert!(app.sessions[app.active].draft.is_empty());
+    assert!(app.notice.contains("not idle"));
+    app.live.dialog_deferred = false;
+
+    app.live.phase = live::Phase::Busy;
+    app.run_palette_action(Action::PiCommand {
+        name: "fixture-action".into(),
+        owner,
+        generation,
+    });
+    assert!(app.sessions[app.active].draft.is_empty());
+    assert!(app.notice.contains("not idle"));
+}
+
+#[test]
+fn live_command_palette_never_lists_commands_for_read_only_or_unselected_runtime() {
+    let (_ctx, mut app) = live_app("normal");
+    app.live.read_only = true;
+    assert!(
+        !app.palette_commands()
+            .iter()
+            .any(|item| matches!(item.action, Action::PiCommand { .. }))
+    );
+
+    app.live.read_only = false;
+    app.live.owner = Some("different-session-owner".into());
+    assert!(
+        !app.palette_commands()
+            .iter()
+            .any(|item| matches!(item.action, Action::PiCommand { .. }))
+    );
+}
+
+#[test]
+fn live_resource_center_reports_observed_rpc_data_without_claiming_package_inventory() {
+    let (ctx, mut app) = live_app("normal");
+    app.open_settings(SettingsTab::Resources);
+    let text = painted_text(&ctx, &mut app, Vec2::new(1200.0, 900.0), vec![]);
+    assert!(text.iter().any(|(value, _)| value == "Resource center"));
+    assert!(text.iter().any(|(value, _)| value.contains("PI commands")));
+    assert!(
+        text.iter()
+            .any(|(value, _)| value.contains("Extensions, skills, prompts and MCP"))
+    );
+    assert!(text.iter().any(|(value, _)| value == "Local packages"));
+    let _ = crate::app::tests::frame(
+        &ctx,
+        &mut app,
+        Vec2::new(1200.0, 900.0),
+        vec![
+            egui::Event::PointerMoved(egui::pos2(800.0, 600.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, -1200.0),
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    let text = painted_text(&ctx, &mut app, Vec2::new(1200.0, 900.0), vec![]);
+    assert!(text.iter().any(|(value, _)| {
+        value.contains(
+            "Installed packages, activation and connection state are not enumerated here.",
+        )
+    }));
+}
+
 #[test]
 fn shortcut_search_and_escape_restore_composer_focus_without_sending() {
     let (ctx, mut app) = app();

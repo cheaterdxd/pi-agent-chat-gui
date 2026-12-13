@@ -141,7 +141,7 @@ impl HarnessApp {
         let stats = if self.preview {
             None
         } else {
-            self.live.visible_stats(self.active)
+            self.live.visible_stats(&self.sessions[self.active].id)
         };
         let reason = match stats {
             Some(stats) if stats.context.is_none() => {
