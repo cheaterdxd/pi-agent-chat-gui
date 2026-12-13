@@ -69,11 +69,15 @@ At widths below 1160 points the inspector is not docked. The **Run & queue** ico
 
 ## Transcript reading — F04a
 
+PI and Preview responses render basic Markdown in a single selectable label, including bold, italics, headings, lists and code. Unfinished delimiters can remain visible during streaming. Copy response keeps the original Markdown. User messages and tool output remain literal. Links and images show their labels without opening or fetching resources.
+
 The transcript starts in Following. Scrolling away or using focused transcript navigation pauses following; new content, tool growth and reflow preserve Reading. Jump or navigation to the end resumes Following. A blank-space click or Tab focuses Conversation; PageUp/PageDown/Home/End and Ctrl variants are scoped there. Selectable/copy text remains available. Jump uses the existing radius and focus feedback, then restores transcript focus when it disappears.
 
 Only runtime per-session offset and at most three row anchors are retained, keyed by stable session/message/tool identity. No reading state or GUI message ID is serialized, and restart starts Following. Composer/Model/Send geometry stays unchanged. F04b now borrows history and uses bounded measured-height culling outside viewport/overscan, preserving stable widget IDs and focused Copy. It still scans/hashes history and cold/reflow spikes remain. See [F04b implementation and measurements](TRANSCRIPT_PERFORMANCE.md) for the historical 113-test/build checkpoint and [F04a](TRANSCRIPT_READING.md) for historical partial native input/OCR evidence; full native visual/keyboard acceptance is still open.
 
 ## Tool timeline — F05
+
+The conversation header has independent Thinking (initially off) and Tool calls (initially on) display toggles. They apply across sessions until exit. PI controls model settings and tool execution. Only thinking text provided by PI is available. Mixed assistant content follows block order, with execution updates attached by call ID. Standalone tool events use their position in the message stream. Copy response excludes thinking and tool data.
 
 Use the existing disclosure pattern with stable session/tool identity. Reserve semantic status and a 32 pt Copy control before truncating the file/command; keep error text visible when closed. Use `theme::foreground` for status colors in both themes. Bounded single-line summaries come from input fields at ingestion, never full output. Duration comes only from PI; narrow headers expose it through status hover, and unknown is distinct from zero. History without a result cannot become Running because another run is Busy. Details show selectable wrapping input/output and explicit partial/missing/empty/non-text messages. Copy is available while closed, copies current text exactly and disables when empty. Demo uses the same renderer with explicit synthetic labels. No new file-opening/command-execution action is introduced.
 

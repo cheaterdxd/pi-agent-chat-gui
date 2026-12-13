@@ -73,14 +73,25 @@ fn details(ui: &mut egui::Ui, tool: &ToolRun) {
 }
 
 impl HarnessApp {
+    #[cfg(test)]
     pub(super) fn tool_timeline_rows(
         &self,
         ui: &mut egui::Ui,
         origin: f32,
         rows: &mut Vec<transcript::Row>,
     ) {
+        self.render_tools(ui, origin, rows, &self.sessions[self.active].tools, true);
+    }
+    pub(super) fn render_tools(
+        &self,
+        ui: &mut egui::Ui,
+        origin: f32,
+        rows: &mut Vec<transcript::Row>,
+        tools: &[ToolRun],
+        first: bool,
+    ) {
         let session = &self.sessions[self.active];
-        if self.preview && !session.tools.is_empty() {
+        if self.preview && first && !tools.is_empty() {
             ui.label(
                 RichText::new("Tool activity · example only. No command was executed.")
                     .small()
@@ -88,7 +99,7 @@ impl HarnessApp {
             );
         }
         let running = matches!(self.live.phase, live::Phase::Busy | live::Phase::Stopping);
-        for tool in &session.tools {
+        for tool in tools {
             let top = ui.next_widget_position().y - origin;
             // Same session/tool identity as the earlier CollapsingHeader. Name,
             // summary, status, output growth and vector position cannot change it.

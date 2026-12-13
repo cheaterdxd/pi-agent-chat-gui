@@ -47,6 +47,7 @@ pub use queue::{QueueLane, QueuedInput, queue_snapshot};
 
 #[derive(Clone, Default)]
 pub struct ToolRun {
+    pub after_message: Option<usize>,
     pub id: String,
     pub name: String,
     pub input: String,

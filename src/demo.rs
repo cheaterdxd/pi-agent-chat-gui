@@ -160,6 +160,10 @@ pub struct Message {
     pub user: bool,
     pub text: String,
     pub image_count: usize,
+    pub thinking: bool,
+    pub tool_id: Option<String>,
+    /// Ordered display fragments for mixed assistant content only.
+    pub parts: Vec<Message>,
 }
 impl Message {
     pub fn new(user: bool, text: impl Into<String>) -> Self {
@@ -170,6 +174,9 @@ impl Message {
             user,
             text: text.into(),
             image_count: 0,
+            thinking: false,
+            tool_id: None,
+            parts: Vec::new(),
         }
     }
 }
@@ -257,6 +264,9 @@ impl Session {
             .count();
         for (old, new) in self.messages[..prefix].iter().zip(&mut messages[..prefix]) {
             new.id = old.id;
+            for (part, prior) in new.parts.iter_mut().zip(&old.parts) {
+                part.id = prior.id;
+            }
         }
         let old_start = self.messages.len() - suffix;
         let new_start = messages.len() - suffix;
@@ -265,6 +275,9 @@ impl Session {
             .zip(&mut messages[new_start..])
         {
             new.id = old.id;
+            for (part, prior) in new.parts.iter_mut().zip(&old.parts) {
+                part.id = prior.id;
+            }
         }
         self.messages = messages;
     }
@@ -427,7 +440,7 @@ pub fn workspace() -> (Vec<Project>, Vec<Session>) {
         ),
         Message::new(
             false,
-            "Use Message agent below to send a task. Choose the model beside Send. Session opens this conversation's agent profile and connection details. Run & queue shows progress and pending follow-ups.\n\nApp settings manages shared model providers and reusable agent profiles. These messages and tool entries are preview examples.",
+            "Choose a model beside Send. Open Session for details or Run & queue for progress. These messages and tool entries are preview examples.",
         ),
     ];
     first.tools = [
@@ -458,6 +471,7 @@ pub fn workspace() -> (Vec<Project>, Vec<Session>) {
     .map(|(index, (name, args, text, error, duration_ms))| {
         let mut tool = crate::pi::ToolRun {
             id: format!("demo-tool-{index}"),
+            after_message: Some(2),
             name: name.into(),
             error,
             duration_ms,

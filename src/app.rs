@@ -56,6 +56,8 @@ pub struct HarnessApp {
     dark: bool,
     inspector: bool,
     navigation_open: bool,
+    show_thinking: bool,
+    show_tools: bool,
     settings: bool,
     settings_tab: SettingsTab,
     selected_profile: usize,
@@ -140,6 +142,8 @@ impl HarnessApp {
             dark: false,
             inspector: false,
             navigation_open: true,
+            show_thinking: false,
+            show_tools: true,
             settings: false,
             settings_tab: SettingsTab::Connection,
             selected_profile: 0,
@@ -448,7 +452,9 @@ impl HarnessApp {
         } else {
             "Installed PI configuration"
         };
-        ui.add(
+        ui.horizontal(|ui| {
+        let width = (ui.available_width() - 168.0 - 2.0 * ui.spacing().item_spacing.x).max(0.0);
+        ui.add_sized([width, 28.0],
             egui::Label::new(
                 RichText::new(format!(
                     "{}  /  {summary}",
@@ -460,6 +466,15 @@ impl HarnessApp {
             .truncate(),
         )
         .on_hover_text(format!("Working folder: {}\n{summary}", session.folder));
+        for (label, visible, hint) in [
+            ("Thinking", &mut self.show_thinking, "Show thinking shared by PI when available. Model settings stay unchanged."),
+            ("Tool calls", &mut self.show_tools, "Show tool calls and results in the conversation. Tools can still run while hidden."),
+        ] {
+            if ui.add_sized([84.0, 28.0], theme::toggle(label, *visible)).on_hover_text(hint).clicked() {
+                *visible = !*visible;
+            }
+        }
+        });
         ui.add_space(4.0);
         ui.separator();
     }

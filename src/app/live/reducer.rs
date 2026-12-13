@@ -200,40 +200,36 @@ impl Reducer<'_> {
                     self.live.message_index = Some(self.session.messages.len());
                     let mut entry = Message::new(user, text);
                     entry.image_count = pi::content_image_count(&message["content"]);
+                    parts::start(&mut entry, message, self.live);
                     self.session.messages.push(entry);
                 }
             }
             "message_update" => {
-                let event = &record["assistantMessageEvent"];
-                let index = event["contentIndex"].as_u64().unwrap_or(0);
-                match event["type"].as_str() {
-                    Some("text_delta") => self
-                        .live
-                        .blocks
-                        .entry(index)
-                        .or_default()
-                        .push_str(event["delta"].as_str().unwrap_or_default()),
-                    Some("text_end") => {
-                        self.live.blocks.insert(
-                            index,
-                            event["content"].as_str().unwrap_or_default().to_owned(),
+                if let Some(index) = self.live.message_index {
+                    if record["assistantMessageEvent"]["type"] == "toolcall_end" {
+                        parts::register_call(
+                            &mut self.session.tools,
+                            &record["assistantMessageEvent"]["toolCall"],
                         );
                     }
-                    _ => return,
-                }
-                if let Some(index) = self.live.message_index {
-                    self.session.messages[index].text = self
-                        .live
-                        .blocks
-                        .values()
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join("\n");
+                    parts::update(
+                        &mut self.session.messages[index],
+                        &record["assistantMessageEvent"],
+                        self.live,
+                    );
                 }
             }
             "message_end" => {
                 let message = &record["message"];
                 if message["role"] == "assistant" {
+                    for block in message["content"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|b| b["type"] == "toolCall")
+                    {
+                        parts::register_call(&mut self.session.tools, block);
+                    }
                     self.session.unseen = true;
                     self.session.last_run_error |= message["stopReason"] == "error"
                         || message["errorMessage"].as_str().is_some();
@@ -247,13 +243,16 @@ impl Reducer<'_> {
                         text.push_str(&format!("\nPI error: {error}"));
                         self.live.notice = format!("PI reported: {error}");
                     }
+                    self.live.blocks.clear();
                     if let Some(index) = self.live.message_index.take() {
+                        parts::set_parts(&mut self.session.messages[index], message);
                         self.session.messages[index].text = text;
                         self.session.messages[index].image_count =
                             pi::content_image_count(&message["content"]);
                     } else {
                         let mut entry = Message::new(message["role"] == "user", text);
                         entry.image_count = pi::content_image_count(&message["content"]);
+                        parts::set_parts(&mut entry, message);
                         self.session.messages.push(entry);
                     }
                 }
@@ -343,6 +342,7 @@ impl Reducer<'_> {
             .position(|tool| tool.id == id)
             .unwrap_or_else(|| {
                 tools.push(ToolRun {
+                    after_message: Some(self.session.messages.len()),
                     id: id.into(),
                     ..ToolRun::default()
                 });
@@ -487,12 +487,18 @@ impl Reducer<'_> {
                         }
                         let mut entry = Message::new(message["role"] == "user", text);
                         entry.image_count = pi::content_image_count(&message["content"]);
+                        parts::set_parts(&mut entry, message);
                         Some(entry)
                     })
                     .collect();
                 self.session.replace_messages(messages);
+                self.live.blocks.clear();
+                let mut position = 0;
                 let mut tools = Vec::new();
                 for message in data["messages"].as_array().into_iter().flatten() {
+                    if matches!(message["role"].as_str(), Some("user" | "assistant")) {
+                        position += 1;
+                    }
                     if message["role"] == "assistant" {
                         for block in message["content"]
                             .as_array()
@@ -522,6 +528,7 @@ impl Reducer<'_> {
                                 .position(|tool| tool.id == id)
                                 .unwrap_or_else(|| {
                                     tools.push(ToolRun {
+                                        after_message: Some(position),
                                         id: id.into(),
                                         name: message["toolName"]
                                             .as_str()

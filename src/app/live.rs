@@ -1,6 +1,7 @@
 use super::*;
 mod extension_text;
 use extension_text::ExtensionText;
+mod parts;
 mod reducer;
 use crate::pi::{self, Bridge, ToolRun, launcher};
 pub(super) use reducer::Reducer;
@@ -102,7 +103,7 @@ pub(super) struct Live {
     committed: bool,
     pending: HashMap<String, Pending>,
     message_index: Option<usize>,
-    blocks: BTreeMap<u64, String>,
+    blocks: BTreeMap<u64, Message>,
 }
 impl Live {
     pub fn for_session(id: String, read_only: bool, skip_project: bool) -> Self {
@@ -1868,6 +1869,85 @@ mod tests {
         app.consume_live(json!({"type":"agent_settled","aborted":false}));
         assert_eq!(app.live.phase, Phase::Ready);
     }
+    #[test]
+    fn mixed_content_keeps_call_order_and_independent_visibility() {
+        use crate::app::tests::painted_text;
+        let ctx = egui::Context::default();
+        theme::load_font(&ctx);
+        let mut app = HarnessApp::live(&ctx);
+        theme::apply(&ctx, app.dark);
+        let size = Vec2::new(1100.0, 900.0);
+        let message = json!({"role":"assistant","content":[
+            {"type":"thinking","thinking":"Summary sample"},
+            {"type":"thinking","thinking":"Hidden sample","redacted":true},
+            {"type":"text","text":"Before sample"},
+            {"type":"toolCall","id":"a","name":"sample_read"},
+            {"type":"toolCall","id":"b","name":"sample_edit"},
+            {"type":"text","text":"After sample"}
+        ]});
+        app.consume_live(
+            json!({"type":"message_start","message":{"role":"assistant","content":[]}}),
+        );
+        app.consume_live(json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"Summary"}}));
+        assert!(app.sessions[0].messages[0].text.is_empty());
+        assert_eq!(app.sessions[0].messages[0].parts[0].text, "Summary");
+        app.consume_live(json!({"type":"message_end","message":message}));
+        for id in ["b", "a"] {
+            app.consume_live(
+                json!({"type":"tool_execution_end","toolCallId":id,"result":{"content":[]}}),
+            );
+        }
+        for reload in [false, true] {
+            if reload {
+                app.load_live_data("get_messages",&json!({"messages":[message,{"role":"toolResult","toolCallId":"b"},{"role":"toolResult","toolCallId":"a"}]}));
+            }
+            assert_eq!(
+                app.sessions[0].messages[0].text,
+                "Before sample\nAfter sample"
+            );
+            for (label, thinking, tools) in [
+                ("Thinking", true, true),
+                ("Tool calls", true, false),
+                ("Thinking", false, false),
+                ("Tool calls", false, true),
+            ] {
+                let labels = painted_text(&ctx, &mut app, size, vec![]);
+                let pos = labels
+                    .iter()
+                    .find(|(text, _)| text == label)
+                    .unwrap()
+                    .1
+                    .center();
+                let mut events = vec![egui::Event::PointerMoved(pos)];
+                for pressed in [true, false] {
+                    events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                painted_text(&ctx, &mut app, size, events);
+                let labels = painted_text(&ctx, &mut app, size, vec![]);
+                let y = |s: &str| {
+                    labels
+                        .iter()
+                        .find(|(text, _)| text.contains(s))
+                        .map(|(_, rect)| rect.top())
+                };
+                assert_eq!(y("Summary sample").is_some(), thinking);
+                assert!(y("Hidden sample").is_none());
+                assert_eq!(y("sample_read").is_some(), tools);
+                assert_eq!(y("sample_edit").is_some(), tools);
+                if tools {
+                    assert!(y("Before sample").unwrap() < y("sample_read").unwrap());
+                    assert!(y("sample_read").unwrap() < y("sample_edit").unwrap());
+                    assert!(y("sample_edit").unwrap() < y("After sample").unwrap());
+                }
+            }
+        }
+    }
+
     #[test]
     fn authoritative_message_end_replaces_streamed_text_without_duplicates() {
         let mut app = HarnessApp::live(&egui::Context::default());

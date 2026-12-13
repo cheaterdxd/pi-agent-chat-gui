@@ -59,6 +59,16 @@ pub fn locate(input: &str) -> Result<Executable, String> {
     };
     let entry = if extension.eq_ignore_ascii_case("js") || extension.eq_ignore_ascii_case("mjs") {
         path.clone()
+    } else if path
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("pi.cmd") || name.eq_ignore_ascii_case("pi"))
+        && parent.join("pi-launcher.js").is_file()
+        && parent
+            .parent()
+            .is_some_and(|root| root.join("install/current-version").is_file())
+    {
+        // Managed PI resolves its current release and sets PI_MANAGED_INSTALL_ROOT.
+        parent.join("pi-launcher.js")
     } else {
         // Resolve the npm package metadata instead of passing paths/prompts through cmd.exe.
         let package = parent.join("node_modules/@earendil-works/pi-coding-agent");

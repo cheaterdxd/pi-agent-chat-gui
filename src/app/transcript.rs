@@ -4,6 +4,7 @@
 use super::*;
 
 mod layout;
+mod markdown;
 pub(super) use layout::LayoutCache;
 
 #[cfg(test)]
@@ -294,7 +295,7 @@ impl HarnessApp {
             .expand2(Vec2::new(0.0, ui.clip_rect().height()));
         if messages.is_empty() {
             let top = ui.next_widget_position().y - origin;
-            ui.add_space(35.0);
+            ui.add_space(12.0);
             ui.label(theme::title("What are we working on?"));
             ui.label(
                 RichText::new(if self.preview {
@@ -314,96 +315,163 @@ impl HarnessApp {
                 bottom: ui.next_widget_position().y - origin,
             });
         }
-        for message in messages {
-            if !message.user && message.text.trim().is_empty() {
-                continue;
+        let mut calls = std::collections::HashMap::new();
+        let mut fallback = std::collections::BTreeMap::<usize, Vec<_>>::new();
+        if self.show_tools && !session.tools.is_empty() {
+            for tool in &session.tools {
+                calls.insert(tool.id.as_str(), tool);
             }
-            let top = ui.next_widget_position().y - origin;
-            let fingerprint = LayoutCache::fingerprint(message);
-            let cached = cache.height(message.id, fingerprint);
-            if let Some(height) = cached
-                && !cache.keeps_focus(message.id)
-                && (top + origin > visible.bottom() || top + origin + height < visible.top())
-            {
-                cache.skip(ui, height);
-                rows.push(Row {
-                    key: RowKey::Message(message.id),
-                    top,
-                    bottom: ui.next_widget_position().y - origin,
-                });
-                continue;
+            for part in messages.iter().flat_map(|m| &m.parts) {
+                if let Some(id) = &part.tool_id {
+                    calls.remove(id.as_str());
+                }
             }
-            ui.push_id(("message", message.id), |ui| {
-                if message.user {
-                    Frame::new()
-                        .fill(theme::paper(self.dark))
-                        .stroke(Stroke::new(1.0_f32, theme::line(self.dark)))
-                        .corner_radius(10)
-                        .inner_margin(16)
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
+            for tool in &session.tools {
+                if calls.contains_key(tool.id.as_str()) {
+                    fallback
+                        .entry(
+                            tool.after_message
+                                .unwrap_or(messages.len())
+                                .min(messages.len()),
+                        )
+                        .or_default()
+                        .push(tool);
+                }
+                calls.insert(tool.id.as_str(), tool);
+            }
+        }
+        let mut first = true;
+        for position in 0..=messages.len() {
+            if let Some(tools) = fallback.remove(&position) {
+                for tool in tools {
+                    self.render_tools(ui, origin, &mut rows, std::slice::from_ref(tool), first);
+                    first = false;
+                }
+            }
+            let Some(parent) = messages.get(position) else {
+                break;
+            };
+            let parts = if parent.parts.is_empty() {
+                std::slice::from_ref(parent)
+            } else {
+                &parent.parts
+            };
+            for message in parts {
+                if let Some(id) = &message.tool_id {
+                    if let Some(tool) = calls.remove(id.as_str()) {
+                        self.render_tools(ui, origin, &mut rows, std::slice::from_ref(tool), first);
+                        first = false;
+                    }
+                    continue;
+                }
+                if message.thinking && !self.show_thinking {
+                    continue;
+                }
+                if !message.user && message.text.trim().is_empty() {
+                    continue;
+                }
+                let top = ui.next_widget_position().y - origin;
+                let fingerprint = LayoutCache::fingerprint(message);
+                let cached = cache.height(message.id, fingerprint);
+                if let Some(height) = cached
+                    && !cache.keeps_focus(message.id)
+                    && (top + origin > visible.bottom() || top + origin + height < visible.top())
+                {
+                    cache.skip(ui, height);
+                    rows.push(Row {
+                        key: RowKey::Message(message.id),
+                        top,
+                        bottom: ui.next_widget_position().y - origin,
+                    });
+                    continue;
+                }
+                ui.push_id(("message", message.id), |ui| {
+                    if message.user {
+                        Frame::new()
+                            .fill(theme::paper(self.dark))
+                            .stroke(Stroke::new(1.0_f32, theme::line(self.dark)))
+                            .corner_radius(10)
+                            .inner_margin(16)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new("You")
+                                        .small()
+                                        .strong()
+                                        .color(theme::muted(self.dark)),
+                                );
+                                ui.add(egui::Label::new(&message.text).selectable(true).wrap());
+                                if message.image_count > 0 {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} image{} sent to PI",
+                                            message.image_count,
+                                            if message.image_count == 1 { "" } else { "s" }
+                                        ))
+                                        .small()
+                                        .color(theme::muted(self.dark)),
+                                    );
+                                }
+                            });
+                    } else if message.thinking {
+                        ui.label(
+                            RichText::new("Thinking")
+                                .small()
+                                .family(theme::semibold())
+                                .color(theme::muted(self.dark)),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&message.text)
+                                    .size(14.0)
+                                    .color(theme::muted(self.dark)),
+                            )
+                            .selectable(true)
+                            .wrap(),
+                        );
+                    } else {
+                        ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("You")
+                                RichText::new(if self.preview { "Preview" } else { "PI" })
                                     .small()
                                     .strong()
                                     .color(theme::muted(self.dark)),
                             );
-                            ui.add(egui::Label::new(&message.text).selectable(true).wrap());
-                            if message.image_count > 0 {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} image{} sent to PI",
-                                        message.image_count,
-                                        if message.image_count == 1 { "" } else { "s" }
-                                    ))
-                                    .small()
-                                    .color(theme::muted(self.dark)),
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let copy = theme::icon_button(
+                                    ui,
+                                    &format!(
+                                        "copy-response-{}-{}",
+                                        self.sessions[self.active].id, message.id
+                                    ),
+                                    theme::Icon::Copy,
+                                    "Copy response",
+                                    false,
                                 );
-                            }
+                                cache.observe_copy(message.id, &copy);
+                                if copy.clicked() {
+                                    ui.ctx().copy_text(parent.text.clone());
+                                }
+                            });
                         });
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(if self.preview { "Preview" } else { "PI" })
-                                .small()
-                                .strong()
-                                .color(theme::muted(self.dark)),
+                        ui.add(
+                            egui::Label::new(markdown::response(&message.text, self.dark))
+                                .selectable(true)
+                                .wrap(),
                         );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let copy = theme::icon_button(
-                                ui,
-                                &format!(
-                                    "copy-response-{}-{}",
-                                    self.sessions[self.active].id, message.id
-                                ),
-                                theme::Icon::Copy,
-                                "Copy response",
-                                false,
-                            );
-                            cache.observe_copy(message.id, &copy);
-                            if copy.clicked() {
-                                ui.ctx().copy_text(message.text.clone());
-                            }
-                        });
-                    });
-                    ui.add(
-                        egui::Label::new(RichText::new(&message.text).size(15.0))
-                            .selectable(true)
-                            .wrap(),
-                    );
-                }
-                ui.add_space(16.0);
-            });
-            let bottom = ui.next_widget_position().y - origin;
-            cache.measured(message.id, fingerprint, bottom - top);
-            rows.push(Row {
-                key: RowKey::Message(message.id),
-                top,
-                bottom,
-            });
+                    }
+                    ui.add_space(16.0);
+                });
+                let bottom = ui.next_widget_position().y - origin;
+                cache.measured(message.id, fingerprint, bottom - top);
+                rows.push(Row {
+                    key: RowKey::Message(message.id),
+                    top,
+                    bottom,
+                });
+            }
         }
         cache.finish();
-        self.tool_timeline_rows(ui, origin, &mut rows);
         if self.viewed_running() {
             let top = ui.next_widget_position().y - origin;
             ui.label(

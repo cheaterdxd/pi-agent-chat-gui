@@ -56,6 +56,30 @@ fn wait_for(bridge: &mut super::Bridge, mut predicate: impl FnMut(&super::Event)
     }
 }
 #[test]
+fn managed_pi_cmd_uses_its_node_launcher() {
+    let root = std::env::temp_dir().join(format!("pi-managed-test-{}", std::process::id()));
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(root.join("install")).unwrap();
+    std::fs::write(root.join("install/current-version"), "1.10.0").unwrap();
+    let shim = bin.join("pi.cmd");
+    std::fs::write(&shim, "@echo fixture").unwrap();
+    let launcher = bin.join("pi-launcher.js");
+    std::fs::write(&launcher, "console.log('managed fixture')").unwrap();
+    let exe = super::launcher::locate(shim.to_str().unwrap()).unwrap();
+    assert_eq!(exe.prefix, vec![super::launcher::display_path(&launcher)]);
+    let output = std::process::Command::new(exe.program)
+        .args(exe.prefix)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        "managed fixture"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn installed_npm_shim_handles_spaces_unicode_and_windows_canonical_paths() {
     let folder = std::env::temp_dir().join(format!("pi-gui-npm-đường dẫn-{}", std::process::id()));
     let package = folder.join("node_modules/@earendil-works/pi-coding-agent");
